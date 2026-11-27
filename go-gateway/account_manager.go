@@ -496,6 +496,7 @@ type AccountManager struct {
 	admitLeases            map[string]globalSpawnLease
 	admitWaiters           []*globalAdmitWaiter
 	childSlotSnaps         map[string]childSlotCountSnap
+	childLoopbackKey       string
 }
 
 func (am *AccountManager) SetPrimaryOccupiedSlotsFn(fn func() int) {
@@ -577,19 +578,27 @@ func isChildAccountWorker() bool {
 
 func NewAccountManager() *AccountManager {
 	return &AccountManager{
-		routing:       (AccountPoolConfig{}).Normalized(),
-		workers:       make(map[string]*accountWorkerProc),
-		crashStates:   make(map[string]workerCrashState),
-		opLocks:       make(map[string]*sync.Mutex),
-		oauthActive:   make(map[string]*pendingOAuthSession),
-		stickyLRU:     newStickySessionLRU(),
-		rrCounters:    make(map[string]uint64),
-		swrrStates:    make(map[string]map[string]*swrrEntry),
-		healthStates:  make(map[string]*accountHealthRuntime),
-		tokCache:      make(map[string]tokenCacheEntry),
-		warmupAttempt: make(map[string]time.Time),
-		admitLeases:   make(map[string]globalSpawnLease),
+		routing:          (AccountPoolConfig{}).Normalized(),
+		workers:          make(map[string]*accountWorkerProc),
+		crashStates:      make(map[string]workerCrashState),
+		opLocks:          make(map[string]*sync.Mutex),
+		oauthActive:      make(map[string]*pendingOAuthSession),
+		stickyLRU:        newStickySessionLRU(),
+		rrCounters:       make(map[string]uint64),
+		swrrStates:       make(map[string]map[string]*swrrEntry),
+		healthStates:     make(map[string]*accountHealthRuntime),
+		tokCache:         make(map[string]tokenCacheEntry),
+		warmupAttempt:    make(map[string]time.Time),
+		admitLeases:      make(map[string]globalSpawnLease),
+		childLoopbackKey: "agy-child-" + randomHex(24),
 	}
+}
+
+func (am *AccountManager) childLoopbackCredential() string {
+	if am != nil && am.childLoopbackKey != "" {
+		return am.childLoopbackKey
+	}
+	return defaultPeerAPIKey(gwcfg.Current())
 }
 
 func (am *AccountManager) accountOpLock(accountID string) *sync.Mutex {
@@ -1434,7 +1443,7 @@ func (am *AccountManager) StopIdleImageGenEngines(ctx context.Context) (int, map
 	if len(children) == 0 {
 		return stopped, byAcc
 	}
-	apiKey := defaultPeerAPIKey(gwcfg.Current())
+	apiKey := am.childLoopbackCredential()
 	subCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 	defer cancel()
 	results := make([]bool, len(children))
@@ -1491,7 +1500,7 @@ func (am *AccountManager) collectGlobalWorkerSlots(now time.Time, timeout time.D
 		return totalLive, totalLogical, totalHibernated, cands
 	}
 
-	apiKey := defaultPeerAPIKey(gwcfg.Current())
+	apiKey := am.childLoopbackCredential()
 	type childRes struct {
 		target globalWorkerTarget
 		snap   WorkerSlotsSnapshot
@@ -2061,7 +2070,7 @@ func (am *AccountManager) hibernateGlobalVictimBatch(ctx context.Context, victim
 		}
 		g.convKeys = append(g.convKeys, v.cand.ConvKey)
 	}
-	apiKey := defaultPeerAPIKey(gwcfg.Current())
+	apiKey := am.childLoopbackCredential()
 	type batchResult struct {
 		accID string
 		resp  HibernateLRUResponse
@@ -3220,6 +3229,11 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 			(!maxConcurrentPromptsEnvSet && strings.HasPrefix(kv, "AGY_MAX_CONCURRENT_PROMPTS=")),
 			strings.HasPrefix(kv, "AGY_UPSTREAM_PROXY="),
 			strings.HasPrefix(kv, "AGY_DASHBOARD_PEERS="),
+			strings.HasPrefix(kv, "AGY_API_KEYS="),
+			strings.HasPrefix(kv, "AGY_API_KEYS_FILE="),
+			strings.HasPrefix(kv, "AGY_DASHBOARD_PASSWORD="),
+			strings.HasPrefix(kv, "AGY_DASHBOARD_PASSWORD_FILE="),
+			strings.HasPrefix(kv, "AGY_CLIENT_KEYS_FILE="),
 			strings.HasPrefix(kv, "AGY_ACCOUNTS_FILE="),
 			strings.HasPrefix(kv, "AGY_PROXY_PRESETS_FILE="),
 			strings.HasPrefix(kv, "AGY_RESIN_PROXY_TOKEN="),
@@ -3263,6 +3277,10 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 		"NO_PROXY=127.0.0.1,localhost,::1",
 		"no_proxy=127.0.0.1,localhost,::1",
 		"AGY_DASHBOARD_PEERS=",
+		"AGY_API_KEYS_FILE=",
+		"AGY_DASHBOARD_PASSWORD=",
+		"AGY_DASHBOARD_PASSWORD_FILE=",
+		"AGY_CLIENT_KEYS_FILE=",
 	)
 	if !hasImgCacheEnv {
 		env = append(env, "AGY_IMAGE_CACHE_MAX_MB=4")
@@ -3492,7 +3510,10 @@ func (am *AccountManager) EnsureAccountWorkerRunningWithContext(ctx context.Cont
 	stderrTail := &boundedTailBuffer{max: 4096}
 	cmd.Stderr = stderrTail
 
-	cmd.Env = buildAccountWorkerEnvEx(acc, homeDir, resolvedProxy, childMemLimit, gwPort, dashPort, childMaxWorkers, childMaxPrompts, gIdle, gBurst, DashboardPort, cfgSnap.MaxConcurrentPromptsEnvSet)
+	cmd.Env = append(
+		buildAccountWorkerEnvEx(acc, homeDir, resolvedProxy, childMemLimit, gwPort, dashPort, childMaxWorkers, childMaxPrompts, gIdle, gBurst, DashboardPort, cfgSnap.MaxConcurrentPromptsEnvSet),
+		"AGY_API_KEYS="+am.childLoopbackKey,
+	)
 
 	if err := cmd.Start(); err != nil {
 		return abortPlaceholder(err, true)
@@ -3795,6 +3816,12 @@ func (am *AccountManager) MatchesAccountKey(candidate string) (accountID string,
 			}
 		}
 	}
+	if ck, ok := GlobalClientKeys.Match(candidate); ok {
+		if ck.Scope == ClientKeyScopeAccount {
+			return ck.ScopeID, true
+		}
+		return "", false
+	}
 	cBytes := []byte(candidate)
 	am.mu.RLock()
 	defer am.mu.RUnlock()
@@ -4032,7 +4059,7 @@ func (am *AccountManager) cancelHoppedSession(oldAccountID, sessionKey string, c
 	if dashPort <= 0 {
 		return
 	}
-	fallbackKey := defaultPeerAPIKey(gwcfg.Current())
+	fallbackKey := am.childLoopbackCredential()
 	doCancel := func(port int, sk string, cids []string, rsn, apiKey, accID string) {
 		payload, err := json.Marshal(map[string]any{
 			"sessionKey": sk,
@@ -4078,7 +4105,7 @@ func (am *AccountManager) pushMonitorPolicyToChild(accountID string, dashPort in
 	if am == nil || dashPort <= 0 {
 		return
 	}
-	apiKey := defaultPeerAPIKey(gwcfg.Current())
+	apiKey := am.childLoopbackCredential()
 	pol := MonitorPolicyFromRouting(cfg, ignoreBurn)
 	doPush := func(port int, p MonitorPolicy, key, accID string) {
 		payload, err := json.Marshal(p)
@@ -4993,17 +5020,19 @@ func (am *AccountManager) ResolveTargetAccountEx(r *http.Request, canonicalModel
 // FilterModelsForRequest filters /v1/models output strictly by the caller's bound account, group, or pool allowlists.
 func (am *AccountManager) FilterModelsForRequest(r *http.Request, all []map[string]any) (filtered []map[string]any, accountID string) {
 	if isChildAccountWorker() || !am.HasConfiguredAccounts() {
-		return all, ""
+		return filterModelsByClientKey(r, all, "id"), ""
 	}
-	return am.filterModelItems(r, all, "id")
+	filtered, accountID = am.filterModelItems(r, all, "id")
+	return filterModelsByClientKey(r, filtered, "id"), accountID
 }
 
 // FilterGeminiModelsForRequest filters /v1beta/models output strictly by the caller's bound account, group, or pool allowlists.
 func (am *AccountManager) FilterGeminiModelsForRequest(r *http.Request, all []map[string]any) (filtered []map[string]any, accountID string) {
 	if isChildAccountWorker() || !am.HasConfiguredAccounts() {
-		return all, ""
+		return filterModelsByClientKey(r, all, "name"), ""
 	}
-	return am.filterModelItems(r, all, "name")
+	filtered, accountID = am.filterModelItems(r, all, "name")
+	return filterModelsByClientKey(r, filtered, "name"), accountID
 }
 
 func (am *AccountManager) filterModelItems(r *http.Request, all []map[string]any, idField string) (filtered []map[string]any, accountID string) {
@@ -5254,6 +5283,8 @@ func (am *AccountManager) isSimpleSinglePrimary(r *http.Request) (string, bool) 
 			return "", false
 		}
 		if rawKey := requestKey(r); strings.ContainsAny(rawKey, "@#") {
+			return "", false
+		} else if ck, ok := GlobalClientKeys.Match(rawKey); ok && ck.Scope != ClientKeyScopeGlobal {
 			return "", false
 		}
 	}
@@ -6223,8 +6254,25 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 		outReq.Header.Del("X-Forwarded-Host")
 		outReq.Header.Del("X-Forwarded-Proto")
 		outReq.Header.Del("X-Forwarded-For")
-		if masterKey := defaultPeerAPIKey(gwcfg.Current()); masterKey != "" {
-			outReq.Header.Set("x-api-key", masterKey)
+		if strings.HasPrefix(outReq.URL.Path, "/v1beta/") {
+			if cleanP, pk := extractGeminiPathKey(outReq.URL.Path); pk != "" {
+				outReq.URL.Path = cleanP
+				outReq.URL.RawPath = ""
+			}
+			if outReq.URL.RawQuery != "" {
+				q := outReq.URL.Query()
+				if q.Has("key") {
+					q.Del("key")
+					outReq.URL.RawQuery = q.Encode()
+				}
+			}
+		}
+		if am.childLoopbackKey != "" {
+			outReq.Header.Set("x-api-key", am.childLoopbackKey)
+			outReq.Header.Del("Authorization")
+			outReq.Header.Del("x-goog-api-key")
+		} else if len(apiKeys) > 0 && len(apiKeys[0]) > 0 {
+			outReq.Header.Set("x-api-key", string(apiKeys[0]))
 			outReq.Header.Del("Authorization")
 			outReq.Header.Del("x-goog-api-key")
 		}
