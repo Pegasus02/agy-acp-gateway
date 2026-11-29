@@ -134,7 +134,7 @@ func isDirectLoopbackSameOrigin(r *http.Request) bool {
 	return isAllowedLoopbackHost(reqHost) && strings.EqualFold(reqHost, u.Host)
 }
 
-func applyCORSAndSecurityGuards(w http.ResponseWriter, r *http.Request) bool {
+func applyCORSAndSecurityGuards(w http.ResponseWriter, r *http.Request, authActive bool) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	isDataPlane := isDataPlaneCORSPath(r.URL.Path)
 	if isDataPlane && origin != "" && len(r.Header.Values("Origin")) == 1 && AllowedCorsOrigins[origin] {
@@ -143,7 +143,7 @@ func applyCORSAndSecurityGuards(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Vary", "Origin")
 	}
 	isV1Beta := strings.HasPrefix(r.URL.Path, "/v1beta/")
-	if !requestAuthActive(r.URL.Path) {
+	if !authActive {
 		if !isAllowedLoopbackHost(r.Host) {
 			if isV1Beta {
 				writeGeminiError(w, http.StatusForbidden, "non-loopback Host header rejected on unauthenticated gateway")
@@ -278,11 +278,11 @@ func isDashboardAuthPath(path string) bool {
 
 // requestAuthActive reports whether the plane serving path enforces credentials; unauthenticated
 // planes additionally get loopback Host / same-origin hardening in applyCORSAndSecurityGuards.
-func requestAuthActive(path string) bool {
-	if isDashboardAuthPath(path) {
+func requestAuthActive(path string, dashboardPath, gatewayHealth bool) bool {
+	if dashboardPath {
 		return dashboardAuthEnabled()
 	}
-	if strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/v1beta/") {
+	if gatewayHealth || strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/v1beta/") {
 		return dataPlaneAuthEnabled()
 	}
 	return dashboardAuthEnabled() && dataPlaneAuthEnabled()
@@ -300,7 +300,7 @@ func (gs *GatewayServer) GatewayOnlyHandler() http.Handler {
 			_, _ = w.Write([]byte(`{"error":"Not found on gateway API port"}`))
 			return
 		}
-		gs.ServeHTTP(w, r)
+		gs.serveHTTP(w, r, true)
 	})
 }
 
@@ -539,6 +539,10 @@ func (cw *childSlotHeaderWriter) Unwrap() http.ResponseWriter {
 }
 
 func (gs *GatewayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	gs.serveHTTP(w, r, false)
+}
+
+func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatewayPort bool) {
 	reqID := gs.reqCounter.Add(1)
 	path := r.URL.Path
 	if r.Method == http.MethodPost && (strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/v1beta/")) {
@@ -592,11 +596,17 @@ func (gs *GatewayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !applyCORSAndSecurityGuards(w, r) {
+	gatewayHealth := gatewayPort && (path == "/health" || path == "/v1/health")
+	dashboardPath := !gatewayHealth && isDashboardAuthPath(path)
+	if !applyCORSAndSecurityGuards(w, r, requestAuthActive(path, dashboardPath, gatewayHealth)) {
 		return
 	}
 
-	if isDashboardAuthPath(path) {
+	if gatewayHealth {
+		if !checkAPIAuth(w, r) {
+			return
+		}
+	} else if dashboardPath {
 		if !checkDashboardAuth(w, r) {
 			return
 		}

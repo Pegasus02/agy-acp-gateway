@@ -94,6 +94,22 @@ func TestAuthSplit_DashboardPasswordIsolatesAdminAndDataPlanes(t *testing.T) {
 		t.Fatalf("expected master API key to get 200 on :18890 /v1/models, got %d", recDataMaster.Code)
 	}
 
+	// Shared health aliases on the API listener use data-plane authentication.
+	for _, path := range []string{"/health", "/v1/health"} {
+		for _, tc := range []struct {
+			key  string
+			want int
+		}{{masterKey, http.StatusOK}, {adminPass, http.StatusUnauthorized}} {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18890"+path, nil)
+			req.Header.Set("x-api-key", tc.key)
+			rec := httptest.NewRecorder()
+			gwOnly.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("gateway %s got %d, want %d", path, rec.Code, tc.want)
+			}
+		}
+	}
+
 	// 3. sha256:<hex> digest and AGY_DASHBOARD_PASSWORD_FILE support + fail-closed on malformed/unreadable file.
 	filePass := "file-admin-pass-2026"
 	hashPass := "hash-only-admin-pass-2026"
