@@ -53,7 +53,7 @@
 ### 环境要求
 
 - 系统：Linux（`linux_amd64` / `linux_arm64`）、macOS（`darwin_amd64` / `darwin_arm64`）或 Windows WSL2。
-- 已安装官方 `agy`（默认路径 `~/.local/bin/agy`），建议 `1.5.16` 版本（`1.5.17`、`1.5.18` 有多扣额度 bug）。
+- 已安装官方 `agy`（默认路径 `~/.local/bin/agy`），默认建议维持 `1.5.16` 版本（`1.5.17`–`1.5.19` 对 `--agent` 按 4x 计费；也支持通过 Default Agent 1x 模式手动切换到最新版）。
 - 打 `900K` 上下文补丁需 Python `3.10+`；网关程序可直接从 [Releases](https://github.com/yuhxuiao/agy-acp-gateway/releases) 下载预编译包，或安装 Go `1.26+` 从源码编译。
 
 ### 1. 准备二进制文件
@@ -363,7 +363,9 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-3.1-flash-image:generateCo
 | `AGY_PREFILL_CANCEL_MIN_ELAPSED_SEC` / `GRACE_SEC` | `30` / `45` | 慢请求运行满 30 秒后若客户端断开，后台继续保留 45 秒供重试复用 |
 | `AGY_MEDIA_RELAY_MAX_BYTES` / `MAX_FILES` | `20971520` / `3` | 音视频/扫描 PDF 单文件字节上限（默认 20 MiB）与单次文件数上限 |
 | `AGY_CONV_KEEP_DAYS` / `AGY_ACP_LOG_MAX_MB` | `4` *(Compose)* / `64` | 会话文件保留天数与单账号日志体积上限（MiB） |
-| `AGY_BLOCKED_VERSIONS` | `1.5.17,1.5.18` | 升级脚本自动跳过的官方问题版本列表 |
+| `AGY_ACP_AGENT_MODE` | `auto` | ACP Agent 模式：`auto`（`<=1.5.16` 走 `custom`，`>=1.5.17` 自动切 `default` 1x + `PreToolUse` Hook）、`custom` 或 `default` |
+| `AGY_ACP_SHADOW_BUILTIN_SKILLS` | `0` | 设为 `1` 时在 Default Agent 模式下遮蔽内置 `<skills>` 段落（缩减约 `4.1 KB` 系统提示词） |
+| `AGY_BLOCKED_VERSIONS` | `1.5.17,1.5.18,1.5.19` | 升级脚本自动跳过的官方受限版本列表（设为 `none` 或传 `--allow-blocked` 可手动切到最新版） |
 
 #### 升级官方 `agy` 与运行测试
 

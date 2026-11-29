@@ -3243,7 +3243,7 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 		"GOGC="+hostGOGC,
 		"GOMEMLIMIT="+childMemLimit,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
-		"AGY_CLI_DISABLE_AUTO_UPDATE=1",
+		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 		"HOME="+homeDir,
 		"AGY_PURE_API_HOME="+filepath.Join(homeDir, ".gemini"),
 		"AGY_DEFAULT_CWD="+filepath.Join(homeDir, "workspace"),

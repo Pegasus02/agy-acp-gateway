@@ -53,7 +53,7 @@ The gateway serves AI APIs on `:18890` and a web admin console on `:18891`. All 
 ### Requirements
 
 - OS: Linux (`linux_amd64` / `linux_arm64`), macOS (`darwin_amd64` / `darwin_arm64`), or Windows with WSL2.
-- Official `agy` CLI installed at `~/.local/bin/agy`. Version **`1.5.16`** is recommended (`1.5.17` and `1.5.18` have an extra quota burn bug).
+- Official `agy` CLI installed at `~/.local/bin/agy`. Version **`1.5.16`** is recommended by default (`1.5.17`–`1.5.19` bill `--agent` custom agents at 4x; the gateway can manually switch to latest `1.5.19+` at 1x via Default Agent mode).
 - Python `3.10+` to apply the `900K` context patch; download `agy-acp-gateway` from [Releases](https://github.com/yuhxuiao/agy-acp-gateway/releases) or build from source with Go `1.26+`.
 
 ### 1. Prepare Binaries
@@ -363,7 +363,9 @@ Most setups only edit the first four variables. Full list is in [`.env.example`]
 | `AGY_PREFILL_CANCEL_MIN_ELAPSED_SEC` / `GRACE_SEC` | `30` / `45` | Keep slow requests (`>=30s`) running for `45s` if the client disconnects so a retry can reuse the result |
 | `AGY_MEDIA_RELAY_MAX_BYTES` / `MAX_FILES` | `20971520` / `3` | Per-file byte limit (`20 MiB` default) and max files per request for Media Relay |
 | `AGY_CONV_KEEP_DAYS` / `AGY_ACP_LOG_MAX_MB` | `4` *(Compose)* / `64` | Conversation retention days and per-account worker log size cap (MiB) |
-| `AGY_BLOCKED_VERSIONS` | `1.5.17,1.5.18` | Upstream `agy` versions skipped automatically by the upgrader |
+| `AGY_ACP_AGENT_MODE` | `auto` | ACP agent mode: `auto` (`<=1.5.16` -> `custom`, `>=1.5.17` -> `default` 1x + `PreToolUse` hook), `custom`, or `default` |
+| `AGY_ACP_SHADOW_BUILTIN_SKILLS` | `0` | Set `1` in Default Agent mode to shadow built-in `<skills>` stubs (`-4.1 KB` system prompt) |
+| `AGY_BLOCKED_VERSIONS` | `1.5.17,1.5.18,1.5.19` | Upstream `agy` versions skipped automatically by the upgrader (set `none` or pass `--allow-blocked` to manually switch to latest) |
 
 #### Upgrading `agy` & Running Tests
 

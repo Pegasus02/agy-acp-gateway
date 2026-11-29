@@ -1003,6 +1003,10 @@ func ensureIsolatedAppDataDir(geminiDir, subDirName string) string {
 }
 
 func EnsurePureApiHome() {
+	EnsurePureApiHomeForMode(effectiveAgyAgentMode())
+}
+
+func EnsurePureApiHomeForMode(agentMode string) {
 	if isWindowsCDrivePath(PureApiHome) {
 		return
 	}
@@ -1024,6 +1028,14 @@ func EnsurePureApiHome() {
 	seedOnboardingFile(filepath.Join(appDataLink, "cache", "onboarding.json"))
 	ensureIsolatedAppDataDir(PureApiHome, ImageGenAppDataDirName)
 	ensureIsolatedAppDataDir(PureApiHome, UsageAppDataDirName)
+
+	isDefaultMode := agentMode == AgentModeDefault
+	_ = syncDefaultAgentHooksFile(PureApiHome, isDefaultMode, false)
+	syncDefaultAgentStrictSettings(appDataLink, isDefaultMode)
+	syncBuiltinSkillShadows(PureApiHome, isDefaultMode && gwcfg.Current().AgyAcpShadowBuiltinSkills)
+	if isDefaultMode {
+		_ = ensureDefaultAgentEmptyCwd()
+	}
 }
 
 func ConversationsDir() string {

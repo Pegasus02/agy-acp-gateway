@@ -108,6 +108,7 @@ type sessionBlobSig struct {
 	sysText          string
 	initSysText      string
 	initAppendPrompt string
+	sessionAgentMode string
 	hibParkedJSON    string
 	initToolsPtr     *ToolDef
 	initToolsLen     int
@@ -131,6 +132,7 @@ type AcpProjectSession struct {
 	SystemText                    string
 	InitialSystemText             string
 	InitialAppendPrompt           string
+	SessionAgentMode              string
 	Codec                         *ReversibleSessionCodec
 	SessionID                     string
 	engineGen                     uint64
@@ -1445,6 +1447,7 @@ func (s *AcpProjectSession) supersedeAsCompactionTarget(sid string, markSidRollo
 	s.HibernatedSessionID = ""
 	s.clearHibernatedParkedCallsLocked()
 	s.InitialAppendPrompt = ""
+	s.SessionAgentMode = ""
 	s.lastCompletedReqFp = ""
 	s.lastCompletedResult = TurnResult{}
 	s.lastCompletedAt = time.Time{}
@@ -1981,23 +1984,76 @@ func mergeReportedToolIdentity(prev, next reportedToolIdentity) reportedToolIden
 	return out
 }
 
+func (s *AcpProjectSession) activeEngineAgentMode() string {
+	if s != nil {
+		if se, ok := s.engine().(*SharedAcpEngine); ok && se != nil {
+			return se.ActiveAgentMode()
+		}
+	}
+	return effectiveAgyAgentMode()
+}
+
 func (s *AcpProjectSession) recordReportedToolUpdate(u map[string]any) {
 	tcID, id := extractToolIdentity(u)
-	if tcID == "" {
-		return
-	}
+	hookDenied := isHookDeniedToolUpdate(u)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.PromptInFlight {
+	inFlight := s.PromptInFlight
+	turn := s.activeTurn
+	sid := s.SessionID
+	if inFlight && tcID != "" {
+		if s.reportedToolCalls == nil {
+			s.reportedToolCalls = make(map[string]reportedToolIdentity)
+		}
+		if prev, exists := s.reportedToolCalls[tcID]; exists {
+			id = mergeReportedToolIdentity(prev, id)
+			s.reportedToolCalls[tcID] = id
+		} else {
+			s.reportedToolCalls[tcID] = id
+		}
+	}
+	s.mu.Unlock()
+	if !inFlight || turn == nil {
 		return
 	}
-	if s.reportedToolCalls == nil {
-		s.reportedToolCalls = make(map[string]reportedToolIdentity)
+	if hookDenied {
+		toolName := strings.TrimSpace(id.name)
+		if toolName == "" {
+			toolName = strings.TrimSpace(id.toolName)
+		}
+		if toolName == "" {
+			toolName = "unknown"
+		}
+		var tripCount int
+		turn.mu.Lock()
+		if !turn.resolved && !turn.hookLoopAborted {
+			counted := false
+			if tcID != "" {
+				if turn.seenHookDeniedCallIDs == nil {
+					turn.seenHookDeniedCallIDs = make(map[string]bool)
+				}
+				if turn.seenHookDeniedCallIDs[tcID] {
+					counted = true
+				} else {
+					turn.seenHookDeniedCallIDs[tcID] = true
+				}
+			}
+			if !counted {
+				turn.consecutiveHookDenials++
+				if turn.consecutiveHookDenials >= maxConsecutiveHookDenials {
+					tripCount = turn.consecutiveHookDenials
+				}
+			}
+		}
+		turn.mu.Unlock()
+		if tripCount >= maxConsecutiveHookDenials {
+			s.abortHookDenialLoopTurn(turn, sid, toolName, tripCount)
+		}
+		return
 	}
-	if prev, exists := s.reportedToolCalls[tcID]; exists {
-		s.reportedToolCalls[tcID] = mergeReportedToolIdentity(prev, id)
-	} else {
-		s.reportedToolCalls[tcID] = id
+	if !isNativeBuiltinToolIdentity(id) {
+		turn.mu.Lock()
+		turn.consecutiveHookDenials = 0
+		turn.mu.Unlock()
 	}
 }
 
@@ -2134,7 +2190,7 @@ func (s *AcpProjectSession) handlePermissionRequest(rpcID any, options []acp.Per
 		s.mu.Lock()
 		sid := s.SessionID
 		s.mu.Unlock()
-		LogEvent("PERMISSION_REJECTED", "Rejected ACP tool permission request ("+reason+")", map[string]any{
+		meta := map[string]any{
 			"convKey":    s.ConvKey,
 			"sessionId":  sid,
 			"reason":     reason,
@@ -2143,7 +2199,11 @@ func (s *AcpProjectSession) handlePermissionRequest(rpcID any, options []acp.Per
 			"serverName": id.serverName,
 			"toolName":   id.toolName,
 			"name":       id.name,
-		})
+		}
+		if s.activeEngineAgentMode() == AgentModeDefault && isNativeBuiltinToolIdentity(id) {
+			LogEvent("HOOK_BYPASS_DETECTED", "Native built-in tool reached ACP permission gate in Default Agent mode (PreToolUse hook bypassed)", meta)
+		}
+		LogEvent("PERMISSION_REJECTED", "Rejected ACP tool permission request ("+reason+")", meta)
 	}
 	if allow && reason != "ws_bridge_internal_await" {
 		s.mu.Lock()
@@ -2314,6 +2374,7 @@ func (s *AcpProjectSession) HandleSessionTextChunk(updType, text string) {
 			if turn.firstTextAt.IsZero() {
 				turn.firstTextAt = now
 			}
+			turn.consecutiveHookDenials = 0
 			turn.textChunks = append(turn.textChunks, text)
 		}
 		turn.mu.Unlock()
@@ -2401,6 +2462,7 @@ func (s *AcpProjectSession) ensureBooted(toolsCatalog []ToolDef, thoughtLevel st
 	hasBridge := len(s.DeclaredMcpTools) > 0
 	oldFp := s.ToolFingerprint
 	oldCat := s.ToolsCatalog
+	oldAgentMode := s.SessionAgentMode
 	msgCnt := s.MessageCount
 	cb := s.onBeforeSpawn
 	closing := s.closing
@@ -2419,7 +2481,9 @@ func (s *AcpProjectSession) ensureBooted(toolsCatalog []ToolDef, thoughtLevel st
 			}
 			defer func() { s.mu.Lock(); s.endSpawnLocked(false); s.mu.Unlock() }()
 		}
-		needNew := toolCatalogNeedsRollover(hasBridge, oldCat, oldFp, toolsCatalog)
+		activeMode := s.activeEngineAgentMode()
+		modeMismatch := hibSid != "" && normalizeSessionAgentMode(oldAgentMode) != activeMode
+		needNew := toolCatalogNeedsRollover(hasBridge, oldCat, oldFp, toolsCatalog) || modeMismatch
 		if hibSid != "" && msgCnt > 0 && !needNew {
 			err := s.reloadHibernatedSession(hibSid, toolsCatalog, thoughtLevel)
 			if err == nil {
@@ -2499,7 +2563,18 @@ func (s *AcpProjectSession) buildAppendSystemPromptWithText(toolsCatalog []ToolD
 	} else {
 		customSys = PruneClientSystemPrompt(sysText)
 	}
-	if customSys == "" && cwd != "" {
+	activeMode := s.activeEngineAgentMode()
+	if activeMode == AgentModeDefault {
+		if cwd != "" {
+			cwdHeader := "Primary working directory: " + cwd + " (overrides any default path shown in <user_information>)."
+			if customSys == "" {
+				customSys = cwdHeader
+			} else if !strings.Contains(customSys, cwd) {
+				customSys = cwdHeader + "\n\n" + customSys
+			}
+		}
+		toolMappingSummary = defaultAgentSemanticOverrides + "\n\n" + toolMappingSummary
+	} else if customSys == "" && cwd != "" {
 		customSys = "Primary working directory: " + cwd
 	}
 	appendPrompt := toolMappingSummary
@@ -2576,10 +2651,15 @@ func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog 
 		}
 		s.mu.Unlock()
 	}
+	activeMode := s.activeEngineAgentMode()
+	acpCwd := s.Cwd
+	if activeMode == AgentModeDefault {
+		acpCwd = ensureDefaultAgentEmptyCwd()
+	}
 	t0 := time.Now()
 	params := map[string]any{
 		"sessionId":  hibSid,
-		"cwd":        s.Cwd,
+		"cwd":        acpCwd,
 		"mcpServers": mcpServers,
 		"_meta": map[string]any{
 			"antigravity": map[string]any{
@@ -2773,11 +2853,16 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 		})
 	}
 
+	activeMode := s.activeEngineAgentMode()
+	acpCwd := s.Cwd
+	if activeMode == AgentModeDefault {
+		acpCwd = ensureDefaultAgentEmptyCwd()
+	}
 	appendPrompt := s.buildAppendSystemPrompt(toolsCatalog)
 
 	t0 := time.Now()
 	rawRes, err := eng.RPC("session/new", map[string]any{
-		"cwd":        s.Cwd,
+		"cwd":        acpCwd,
 		"mcpServers": mcpServers,
 		"_meta": map[string]any{
 			"antigravity": map[string]any{
@@ -2802,6 +2887,7 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 	s.clearHibernatedParkedCallsLocked()
 	s.InitialSystemText = s.SystemText
 	s.InitialAppendPrompt = appendPrompt
+	s.SessionAgentMode = activeMode
 	s.lastCompletedReqFp = ""
 	s.lastCompletedResult = TurnResult{}
 	s.lastCompletedAt = time.Time{}

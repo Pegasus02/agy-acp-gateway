@@ -7,7 +7,7 @@ RUN apt-get update \
  && mkdir -p /data && chown agy:agy /data
 
 COPY bin/agy-acp-900k bin/agy-acp-gateway /app/bin/
-RUN chmod 755 /app/bin/* && ln -s /app/bin/agy-acp-900k /usr/local/bin/agy
+RUN chmod 555 /app/bin/agy-acp-900k && chmod 755 /app/bin/agy-acp-gateway && ln -s /app/bin/agy-acp-900k /usr/local/bin/agy
 
 # HOME=/data so `agy` login (docker exec) and the gateway's engine share one token + conversation store:
 #   /data/.gemini/antigravity-cli/antigravity-oauth-token

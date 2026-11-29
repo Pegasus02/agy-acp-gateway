@@ -89,6 +89,7 @@ type SessionSnapshot struct {
 	SystemText           string
 	InitSystemText       string
 	InitAppendPrompt     string
+	SessionAgentMode     string
 	HibernatedParkedJSON string
 	MsgCount             int
 	HistoryFp            string

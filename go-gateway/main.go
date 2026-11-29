@@ -17,6 +17,16 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 {
+		switch os.Args[1] {
+		case "--hook-deny-native":
+			_, _ = os.Stdout.WriteString(defaultAgentMainHookDenyJSON + "\n")
+			os.Exit(0)
+		case "--hook-deny-media-nonread":
+			_, _ = os.Stdout.WriteString(defaultAgentMediaHookDenyJSON + "\n")
+			os.Exit(0)
+		}
+	}
 	gwcfg.InitProcessGCDefaults()
 	// container first-run: make sure the default workspace and log dir exist
 	_ = os.MkdirAll(DefaultCwd, 0755)

@@ -45,7 +45,7 @@ def _resolve_proxy():
 
 
 proxy = _resolve_proxy()
-env = dict(os.environ, NO_PROXY="127.0.0.1,localhost,::1", no_proxy="127.0.0.1,localhost,::1")
+env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true", NO_PROXY="127.0.0.1,localhost,::1", no_proxy="127.0.0.1,localhost,::1")
 if proxy:
     env["HTTPS_PROXY"] = proxy
     env["HTTP_PROXY"] = proxy

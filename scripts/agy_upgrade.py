@@ -27,6 +27,7 @@ FAKE_E2E_SCENARIOS = ("text", "tool_roundtrip", "model_switch", "protocols", "th
 DEFAULT_BLOCKED_AGY_VERSIONS = {
     "1.5.17": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
     "1.5.18": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
+    "1.5.19": "agy#1890 (--agent 4x Gemini quota burn), agy#1872 & agy#1916",
 }
 
 
@@ -430,6 +431,7 @@ def patch_candidate(official, stage, dry=False):
     if not dry:
         run([sys.executable, ROOT/"tools/agy_extra_patch.py", "--binary", staged, "--check"], log=stage/"patch.log")
     check_media_strict_g5(staged, stage)
+    staged.chmod(0o555)
 
 
 def build_candidate(official, *, contract=False, live=False, port=18892, dry=False, allow_blocked=False):
@@ -513,6 +515,8 @@ def restore_release(backup):
         target = ROOT/"bin"/name
         if name in saved:
             atomic_copy(backup/name, target)
+            if name == FILES["upstream"]:
+                target.chmod(0o555)
         elif target.exists():
             os.replace(target, backup/(name+".displaced-"+uuid.uuid4().hex[:6]))
 
@@ -538,6 +542,8 @@ def install(stage, *, allow_blocked=False):
     try:
         for name in FILES.values():
             atomic_copy(stage/name, ROOT/"bin"/name)
+            if name == FILES["upstream"]:
+                (ROOT/"bin"/name).chmod(0o555)
         atomic_copy(stage/"manifest.json", ROOT/"bin/agy-acp-900k.manifest.json")
         run([ROOT/"scripts/gw.sh", "start", "go"], env=env, timeout=40)
         probe_metadata(18890)

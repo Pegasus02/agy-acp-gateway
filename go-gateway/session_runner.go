@@ -1878,6 +1878,27 @@ func (e *runawayCRAbortedError) Unwrap() error {
 	return e.cause
 }
 
+type hookDenialLoopAbortedError struct {
+	ToolName string
+	Count    int
+	Limit    int
+	cause    *SoftError
+}
+
+func (e *hookDenialLoopAbortedError) Error() string {
+	if e != nil && e.cause != nil {
+		return e.cause.Error()
+	}
+	return "Aborted repeated built-in tool denial loop (builtin_tool_loop_aborted)"
+}
+
+func (e *hookDenialLoopAbortedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
 type eofRetryLoopAbortedError struct {
 	Attempts int
 	Detail   string
@@ -1953,7 +1974,17 @@ func isUpstreamInvalidArgumentErr(err error) bool {
 // TouchPromptActivityForUpdate implements acpUpdateActivityToucher so tool_call, tool_call_update,
 // and usage_update notifications reset the post-chunk stream idle clock.
 func (s *AcpProjectSession) TouchPromptActivityForUpdate(updType string) {
+	s.TouchPromptActivityForUpdateMap(updType, nil)
+}
+
+// TouchPromptActivityForUpdateMap implements acpUpdateActivityToucherWithPayload and filters out
+// hook-denied or unauthorized native built-in tool updates so a looping model cannot reset
+// stream_idle or distort TTFT.
+func (s *AcpProjectSession) TouchPromptActivityForUpdateMap(updType string, u map[string]any) {
 	if s == nil {
+		return
+	}
+	if (updType == "tool_call" || updType == "tool_call_update") && isUnauthorizedOrHookDeniedToolUpdate(u) {
 		return
 	}
 	s.mu.Lock()
@@ -2140,6 +2171,61 @@ func (s *AcpProjectSession) abortRunawayCRTurn(turn *activeTurnState, sid, strea
 	}
 }
 
+func (s *AcpProjectSession) abortHookDenialLoopTurn(turn *activeTurnState, sid, toolName string, count int) {
+	if s == nil || turn == nil {
+		return
+	}
+	turn.mu.Lock()
+	if turn.resolved || turn.hookLoopAborted {
+		turn.mu.Unlock()
+		return
+	}
+	if turn.batchTimer != nil {
+		turn.batchTimer.Stop()
+	}
+	turn.hookLoopAborted = true
+	turn.resolved = true
+	turn.failed = true
+	turn.upstreamDone = true
+	if turn.releaseSem != nil {
+		turn.releaseOnce.Do(turn.releaseSem)
+	}
+	turn.mu.Unlock()
+
+	if sid == "" {
+		s.mu.Lock()
+		sid = s.SessionID
+		s.mu.Unlock()
+	}
+	LogEvent("BUILTIN_TOOL_LOOP_ABORTED", fmt.Sprintf("Aborted turn after %d consecutive PreToolUse hook denials (last tool: %s)", count, toolName), map[string]any{
+		"convKey":   s.ConvKey,
+		"sessionId": sid,
+		"toolName":  toolName,
+		"count":     count,
+		"limit":     maxConsecutiveHookDenials,
+	})
+	if sid != "" {
+		go s.engine().CancelSession(sid)
+		s.advanceUsageWatermarks(sid)
+	}
+	turn.CancelContext()
+	turn.closeDelta()
+	soft := &SoftError{
+		StatusCode: http.StatusBadGateway,
+		ErrorType:  "builtin_tool_loop_aborted",
+		Message:    fmt.Sprintf("Aborted turn after %d consecutive blocked built-in tool attempts (last tool: %s)", count, toolName),
+	}
+	select {
+	case turn.errChan <- &hookDenialLoopAbortedError{
+		ToolName: toolName,
+		Count:    count,
+		Limit:    maxConsecutiveHookDenials,
+		cause:    soft,
+	}:
+	default:
+	}
+}
+
 func isNonTransientOrFatalUpstreamErr(err error) bool {
 	if err == nil {
 		return true
@@ -2153,6 +2239,10 @@ func isNonTransientOrFatalUpstreamErr(err error) bool {
 	}
 	var crErr *runawayCRAbortedError
 	if errors.As(err, &crErr) {
+		return true
+	}
+	var hookLoopErr *hookDenialLoopAbortedError
+	if errors.As(err, &hookLoopErr) {
 		return true
 	}
 	var eofAbortErr *eofRetryLoopAbortedError
@@ -2714,9 +2804,13 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 		if firstChunkTO < wakeCap {
 			wakeCap = firstChunkTO
 		}
+		outboundPromptBlocks := promptBlocks
+		if s.activeEngineAgentMode() == AgentModeDefault {
+			outboundPromptBlocks = escapeAcpPromptBlocksForDefaultAgent(promptBlocks)
+		}
 		rpcParams := map[string]any{
 			"sessionId": sid,
-			"prompt":    promptBlocks,
+			"prompt":    outboundPromptBlocks,
 		}
 		var rawRes json.RawMessage
 		var err error
@@ -4574,11 +4668,25 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	hasBridge := len(s.DeclaredMcpTools) > 0
 	liveCat := s.ToolsCatalog
 	liveFp := s.ToolFingerprint
+	prevSessionAgentMode := s.SessionAgentMode
 	noSession := s.SessionID == ""
 	hibBeforeBoot := s.HibernatedSessionID
 	prevModelBeforeBoot := s.ModelID
 	prevTierBeforeBoot := s.ThoughtLevel
 	s.mu.Unlock()
+
+	if !isRollover && hasExistingSession {
+		activeMode := s.activeEngineAgentMode()
+		oldMode := normalizeSessionAgentMode(prevSessionAgentMode)
+		if oldMode != activeMode {
+			LogEvent("AGENT_MODE_SWITCH_ROLLOVER", "Session agent mode differs from active engine mode; forcing fresh session rollover", map[string]any{
+				"convKey": s.ConvKey, "sessionId": oldSid, "fromMode": oldMode, "toMode": activeMode,
+			})
+			isRollover = true
+			strippedHibernatedAsst = false
+			rolloverReason = "rollover_agent_mode_switch"
+		}
+	}
 
 	if !isRollover && hasExistingSession && toolCatalogNeedsRollover(hasBridge, liveCat, liveFp, toolsCatalog) {
 		added, _, changed := diffToolCatalogs(liveCat, toolsCatalog)

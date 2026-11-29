@@ -1882,10 +1882,12 @@ class UpgraderTest(unittest.TestCase):
             self.assertEqual(default_map, self.m.DEFAULT_BLOCKED_AGY_VERSIONS)
             self.assertIn("1.5.17", default_map)
             self.assertIn("1.5.18", default_map)
+            self.assertIn("1.5.19", default_map)
             self.assertIn("agy#1890", default_map["1.5.17"])
             self.assertIn("agy#1872", default_map["1.5.18"])
+            self.assertIn("agy#1916", default_map["1.5.19"])
             self.assertNotIn("1.5.16", default_map)
-            self.assertNotIn("1.5.19", default_map)
+            self.assertNotIn("1.5.20", default_map)
             # Mutating returned dict must not mutate module constant
             default_map["9.9.9"] = "mutated"
             self.assertNotIn("9.9.9", self.m.DEFAULT_BLOCKED_AGY_VERSIONS)
@@ -1966,7 +1968,7 @@ class UpgraderTest(unittest.TestCase):
             (stage / "agy-acp-900k").write_text("patched-bin")
             return "patched ok"
 
-        # 1. Unblocked 1.5.19 proceeds normally even if an old blocked 1.5.18 ready candidate was present.
+        # 1. Unblocked 1.5.20 proceeds normally even if an old blocked 1.5.18 ready candidate was present.
         self.m.save_state({
             "candidate": {
                 "id": "agy-1.5.18-oldready",
@@ -1980,7 +1982,7 @@ class UpgraderTest(unittest.TestCase):
             "history": [],
         })
         with self._env_without("AGY_BLOCKED_VERSIONS"), \
-                mock.patch.object(self.m, "latest_release", return_value={"tag_name": "1.5.19"}), \
+                mock.patch.object(self.m, "latest_release", return_value={"tag_name": "1.5.20"}), \
                 mock.patch.object(self.m, "fetch_pool_view", return_value={}), \
                 mock.patch.object(self.m, "download_g1", return_value="g1 ok") as dl_mock, \
                 mock.patch.object(self.m, "patch_g2", side_effect=fake_patch) as p2_mock, \
@@ -1995,7 +1997,7 @@ class UpgraderTest(unittest.TestCase):
         g3_mock.assert_called_once()
         g4_mock.assert_called_once()
         st = self.m.load_state()
-        self.assertEqual(st["candidate"]["version"], "1.5.19")
+        self.assertEqual(st["candidate"]["version"], "1.5.20")
         self.assertEqual(st["candidate"]["state"], "ready")
         self.assertNotIn("lastCheckNote", st)
 
@@ -2404,7 +2406,7 @@ class UpgraderTest(unittest.TestCase):
         # 1. G5 failure in cmd_check blocks candidate promotion before G3/G4 run (never ready!)
         with self._env_without("AGY_BLOCKED_VERSIONS"), \
                 self._env_without("AGY_SKIP_G5_MEDIA_CHECK"), \
-                mock.patch.object(self.m, "latest_release", return_value={"tag_name": "1.5.19"}), \
+                mock.patch.object(self.m, "latest_release", return_value={"tag_name": "1.5.20"}), \
                 mock.patch.object(self.m, "fetch_pool_view", return_value={}), \
                 mock.patch.object(self.m, "download_g1", return_value="g1 ok"), \
                 mock.patch.object(self.m, "patch_g2", side_effect=fake_patch), \
@@ -2631,6 +2633,64 @@ class UpgraderTest(unittest.TestCase):
                 mock.patch.object(self.m, "log"):
             with self.assertRaisesRegex(RuntimeError, "verification required"):
                 self.m.live_g4(self.root, self.root / "bin", view_live)
+
+    def test_v24_blocks_1519_by_default_sets_0555_and_supports_manual_switch(self):
+        d16 = self._setup_agy_symlink("1.5.16-aaaa1111", "agy-1516")
+
+        def fake_patch(stage):
+            (stage / "agy-acp-900k").write_bytes(b"patched-1519")
+            return "patched ok"
+
+        # 1. Default check skips 1.5.19; --allow-blocked stages it on demand
+        with self._env_without("AGY_BLOCKED_VERSIONS"), \
+                self._env_without("AGY_ALLOW_BLOCKED_VERSIONS"), \
+                mock.patch.object(self.m, "latest_release", return_value={"tag_name": "1.5.19"}), \
+                mock.patch.object(self.m, "download_g1") as dl_skip:
+            rc_skip = self.m.cmd_check(types.SimpleNamespace(force=False, allow_blocked=False))
+        self.assertEqual(rc_skip, 0)
+        dl_skip.assert_not_called()
+
+        with self._env_without("AGY_BLOCKED_VERSIONS"), \
+                self._env_without("AGY_ALLOW_BLOCKED_VERSIONS"), \
+                mock.patch.object(self.m, "latest_release", return_value={"tag_name": "1.5.19"}), \
+                mock.patch.object(self.m, "fetch_pool_view", return_value={}), \
+                mock.patch.object(self.m, "download_g1", return_value="g1 ok") as dl_ok, \
+                mock.patch.object(self.m, "patch_g2", side_effect=fake_patch), \
+                mock.patch.object(self.m, "media_strict_g5", return_value="g5 ok"), \
+                mock.patch.object(self.m, "contract_g3", return_value="g3 ok"), \
+                mock.patch.object(self.m, "live_g4", return_value="g4 ok"):
+            rc_ok = self.m.cmd_check(types.SimpleNamespace(force=False, allow_blocked=True))
+        self.assertEqual(rc_ok, 0)
+        dl_ok.assert_called_once()
+        st = self.m.load_state()
+        cand = st["candidate"]
+        self.assertEqual(cand["version"], "1.5.19")
+        self.assertEqual(cand["state"], "ready")
+
+        # 2. apply_agy with allow_blocked=True installs agy-acp-900k with mode 0555 (no write bits)
+        with self._env_without("AGY_BLOCKED_VERSIONS"), \
+                mock.patch.object(self.m, "finish_agy", return_value=True):
+            ok = self.m.apply_agy(st, cand, allow_blocked=True)
+        self.assertTrue(ok)
+        installed_bin = self.m.AGY_DIR / cand["installed"] / "agy-acp-900k"
+        self.assertEqual(self.m.stat.S_IMODE(installed_bin.stat().st_mode), 0o555)
+
+        # 3. list_installed_agy_versions sees both 1.5.19 (current) and 1.5.16
+        listed = self.m.list_installed_agy_versions()
+        by_ver = {x["version"]: x for x in listed}
+        self.assertIn("1.5.16", by_ver)
+        self.assertIn("1.5.19", by_ver)
+        self.assertTrue(by_ver["1.5.19"]["current"])
+        self.assertFalse(by_ver["1.5.16"]["current"])
+
+        # 4. cmd_switch toggles cleanly back to 1.5.16 (no --allow-blocked needed) and refuses 1.5.19 without --allow-blocked
+        with self._env_without("AGY_BLOCKED_VERSIONS"), self._env_without("AGY_ALLOW_BLOCKED_VERSIONS"):
+            self.assertEqual(self.m.cmd_switch(types.SimpleNamespace(target="1.5.16", allow_blocked=False)), 0)
+            self.assertEqual(self.m.current_agy_dir(), d16)
+            with self.assertRaisesRegex(RuntimeError, "refusing to switch to blocked agy 1.5.19"):
+                self.m.cmd_switch(types.SimpleNamespace(target="1.5.19", allow_blocked=False))
+            self.assertEqual(self.m.cmd_switch(types.SimpleNamespace(target="1.5.19", allow_blocked=True)), 0)
+            self.assertEqual(self.m.current_agy_dir().name, cand["installed"])
 
 
 if __name__ == "__main__":

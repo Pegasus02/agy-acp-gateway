@@ -110,6 +110,22 @@ func parseSpawnAgentName(args []string) string {
 	return ""
 }
 
+func parseSpawnAppDataDir(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if (a == "--app-data-dir" || a == "--app_data_dir") && i+1 < len(args) {
+			return strings.TrimSpace(args[i+1])
+		}
+		if strings.HasPrefix(a, "--app-data-dir=") {
+			return strings.TrimSpace(strings.TrimPrefix(a, "--app-data-dir="))
+		}
+		if strings.HasPrefix(a, "--app_data_dir=") {
+			return strings.TrimSpace(strings.TrimPrefix(a, "--app_data_dir="))
+		}
+	}
+	return ""
+}
+
 func handleFakeImageGen(reqID any, sess *sessionInfo, txt string, tNum int, cCh <-chan struct{}) {
 	curConc := fakeImageConcCur.Add(1)
 	for {
@@ -786,6 +802,7 @@ func main() {
 		entry, _ := json.Marshal(map[string]any{
 			"pid":                  os.Getpid(),
 			"agent":                parseSpawnAgentName(os.Args[1:]),
+			"appDataDir":           parseSpawnAppDataDir(os.Args[1:]),
 			"args":                 os.Args[1:],
 			"hasProcessPerSession": hasCLIArg(os.Args[1:], "--process-per-session"),
 		})
@@ -1036,7 +1053,7 @@ func main() {
 					handleFakeImageGen(reqID, sess, txt, tNum, cCh)
 					return
 				}
-				if parseSpawnAgentName(os.Args[1:]) == "ws-media" {
+				if parseSpawnAgentName(os.Args[1:]) == "ws-media" || parseSpawnAppDataDir(os.Args[1:]) == "antigravity-cli-media" {
 					handleFakeMediaRelay(reqID, sess, txt, pLinks, pImgCnt, tNum, cCh)
 					return
 				}

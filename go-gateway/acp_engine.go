@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"testing"
 	"time"
 	"unicode/utf8"
 
@@ -173,6 +174,10 @@ type acpUpdateActivityToucher interface {
 	TouchPromptActivityForUpdate(updType string)
 }
 
+type acpUpdateActivityToucherWithPayload interface {
+	TouchPromptActivityForUpdateMap(updType string, u map[string]any)
+}
+
 // acpCancelObserver is an optional hook notified when CancelSession is sent to the ACP engine.
 type acpCancelObserver interface {
 	OnEngineCancelSession(sid string)
@@ -268,7 +273,9 @@ func dispatchAcpSessionUpdate(e *SharedAcpEngine, rawParams json.RawMessage) {
 	var generic map[string]any
 	if json.Unmarshal(env.Update, &generic) == nil {
 		if updType, _ := generic["sessionUpdate"].(string); updType == "tool_call" || updType == "tool_call_update" || updType == "usage_update" {
-			if toucher, okT := l.(acpUpdateActivityToucher); okT {
+			if toucherMap, okM := l.(acpUpdateActivityToucherWithPayload); okM {
+				toucherMap.TouchPromptActivityForUpdateMap(updType, generic)
+			} else if toucher, okT := l.(acpUpdateActivityToucher); okT {
 				toucher.TouchPromptActivityForUpdate(updType)
 			}
 		}
@@ -295,6 +302,7 @@ type SharedAcpEngine struct {
 	cmd              *exec.Cmd
 	startedBin       string
 	startedHome      string
+	startedAgentMode string
 	exitDone         chan struct{}
 	replyCh          chan map[string]any
 	stdin            *bufio.Writer
@@ -356,6 +364,25 @@ func (e *SharedAcpEngine) StartedBinaryAndHome() (bin, home string, alive bool) 
 	return e.startedBin, e.startedHome, e.cmd != nil && e.cmd.Process != nil
 }
 
+// ActiveAgentMode returns the effective agent mode ("custom" or "default") of this engine.
+// When the engine is alive it reports the mode it was actually booted with; otherwise it
+// resolves the mode that the next EnsureStarted() will use.
+func (e *SharedAcpEngine) ActiveAgentMode() string {
+	if e != nil {
+		if e.agentName == ImageGenAgentName {
+			return AgentModeCustom
+		}
+		e.mu.Lock()
+		mode := e.startedAgentMode
+		alive := e.cmd != nil && e.cmd.Process != nil
+		e.mu.Unlock()
+		if alive && mode != "" {
+			return mode
+		}
+	}
+	return effectiveAgyAgentMode()
+}
+
 func (e *SharedAcpEngine) IsBooting() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -381,6 +408,11 @@ func detectAgySemver(binPath string) string {
 			cacheKey = fmt.Sprintf("%s|%d|%d", resolved, st.Size(), st.ModTime().UnixNano())
 		} else {
 			cacheKey = resolved
+		}
+	}
+	if testing.Testing() {
+		if fakeVer := gwcfg.Current().FakeAcpVersion; fakeVer != "" {
+			cacheKey += "|fake=" + fakeVer
 		}
 	}
 	semverCacheMu.Lock()
@@ -434,7 +466,6 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 		e.mu.Unlock()
 	}()
 
-	EnsurePureApiHome()
 	// Child agy processes keep an isolated 180MiB GOMEMLIMIT rather than inheriting the
 	// gateway's 256MiB ceiling so 8 resident workers stay well inside container memory bounds.
 	snap := gwcfg.Current()
@@ -451,13 +482,26 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	if appDataDir == "" {
 		appDataDir = DefaultAppDataDirName
 	}
+	isImageGen := agentName == ImageGenAgentName
 	isMediaRelay := agentName == MediaRelayAgentName
+	mainMode := resolveEffectiveAgentMode(snap.AgyAcpAgentMode, PatchedAgyBin)
+	effectiveMode := mainMode
+	if isImageGen {
+		// ws-imagegen uses a dedicated image quota pool (#1680) and requires --agent ws-imagegen.
+		// Its plugin frontmatter sets inheritCustomizations: false, so PureApiHome/config/hooks.json
+		// must continue reflecting mainMode and never be deleted when ws-imagegen starts.
+		effectiveMode = AgentModeCustom
+	}
+	EnsurePureApiHomeForMode(mainMode)
 	geminiDir := PureApiHome
 	procCwd := DefaultCwd
+	if !isMediaRelay && !isImageGen && effectiveMode == AgentModeDefault {
+		procCwd = ensureDefaultAgentEmptyCwd()
+	}
 	agyHome := resolveIsolatedAgyHome(PureApiHome)
 	mediaTmpDir := ""
 	if isMediaRelay {
-		mh, mhErr := ensureMediaRelayHome(PureApiHome)
+		mh, mhErr := ensureMediaRelayHomeForMode(PureApiHome, effectiveMode)
 		if mhErr != nil {
 			return mhErr
 		}
@@ -478,29 +522,36 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 		startCat = "ACP_IMAGEGEN_ENGINE_START"
 		startMsg = "Starting dedicated agy-acp-900k " + agentName + " engine (Go Native)"
 	}
+	loggedAgent := agentName
+	if !isImageGen && effectiveMode == AgentModeDefault {
+		loggedAgent = ""
+	}
 	LogEvent(startCat, startMsg, map[string]any{
-		"agent":      agentName,
+		"agent":      loggedAgent,
+		"agentMode":  effectiveMode,
 		"appDataDir": appDataDir,
 		"home":       geminiDir,
 		"gomemlimit": gomem,
 	})
 
 	clientVer := detectAgySemver(PatchedAgyBin)
-	// Note (#1898): Do NOT pass --include-default-customizations=false here.
-	// Verified via bin/agy-acp-900k disassembly: setting include-default-customizations=false
-	// flips customizations.Manager+0x319 (disableDefaultCustomizations), which drops pluginKind
-	// in customizations.NewManager (0x90c6f45..0x90c6fa6) and makes LoadPluginDirWithErrors
-	// (0x90e2f97) return nil immediately — preventing --agent ws-bridge and --agent ws-imagegen
-	// from being discovered under <PureApiHome>/config/plugins/. Agent-level isolation is instead
-	// enforced via `inheritCustomizations: false` + `excludeDefaultComponents: true` in the
-	// generated plugin agent frontmatter plus isolated --gemini-dir / HOME.
+	// Note (#1898 / #1890): Do NOT pass --include-default-customizations=false here.
+	// In custom mode (<=1.5.16 or AGY_ACP_AGENT_MODE=custom), agent-level isolation is enforced
+	// via --agent <name> with `inheritCustomizations: false` + `excludeDefaultComponents: true`.
+	// In default mode (>=1.5.17 under auto, or AGY_ACP_AGENT_MODE=default), omitting --agent
+	// keeps requestType="agent" (1.000x billing) while isolating tools via <geminiDir>/config/hooks.json
+	// RE2 DFA-complement PreToolUse hook, strict settings.json, and neutral read-only empty-cwd.
 	args := []string{
 		"acp",
 		"--gemini-dir", geminiDir,
 		"--app-data-dir", appDataDir,
-		"--agent", agentName,
 	}
-	if agentName != ImageGenAgentName {
+	if isImageGen || effectiveMode != AgentModeDefault {
+		args = append(args, "--agent", agentName)
+	}
+	// Both ws-imagegen and ws-media are single-concurrency auxiliary engines; omitting
+	// --process-per-session avoids a ~121 MiB redundant front-router process per engine.
+	if !isImageGen && !isMediaRelay {
 		args = append(args, "--process-per-session")
 	}
 	args = append(args,
@@ -544,6 +595,7 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	e.cmd = cmd
 	e.startedBin = resolvedBin
 	e.startedHome = startedHome
+	e.startedAgentMode = effectiveMode
 	done := make(chan struct{})
 	replyCh := make(chan map[string]any, 256)
 	e.exitDone = done
@@ -615,7 +667,7 @@ func (e *SharedAcpEngine) StopEngine() {
 	}
 	e.stopping = true
 	cmd, done, stdinCloser := e.cmd, e.exitDone, e.stdinCloser
-	e.cmd, e.startedBin, e.startedHome, e.stdin, e.stdinCloser, e.replyCh = nil, "", "", nil, nil, nil
+	e.cmd, e.startedBin, e.startedHome, e.startedAgentMode, e.stdin, e.stdinCloser, e.replyCh = nil, "", "", "", nil, nil, nil
 	e.mu.Unlock()
 	defer func() { e.mu.Lock(); e.stopping = false; e.bootCond.Broadcast(); e.mu.Unlock() }()
 	if stdinCloser != nil {
@@ -720,7 +772,7 @@ func buildAgySubprocessEnv(baseEnv []string, agyHome, mediaTmpDir, gogc, gomem, 
 		"MALLOC_TRIM_THRESHOLD_="+trimThresh,
 		"MALLOC_MMAP_THRESHOLD_="+mmapThresh,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
-		"AGY_CLI_DISABLE_AUTO_UPDATE=1",
+		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 		"HTTP_PROXY="+proxy,
 		"HTTPS_PROXY="+proxy,
 		"http_proxy="+proxy,
@@ -764,6 +816,7 @@ func isStrippedLeafAgySubprocessEnv(kv string) bool {
 		"AGY_RESIN_PROXY_TOKEN=", "AGY_RESIN_HOST=",
 		"AGY_PROXY_PRESETS_FILE=", "AGY_UPSTREAM_PROXY=",
 		"AGY_DASHBOARD_PEERS=",
+		"AGY_ACP_AGENT_MODE=", "AGY_ACP_SHADOW_BUILTIN_SKILLS=",
 	} {
 		if strings.HasPrefix(kv, prefix) {
 			return true
@@ -1610,6 +1663,9 @@ type activeTurnState struct {
 	crCheckedInDispatch    bool   // true when dispatchAcpSessionUpdate already checked raw chunks
 	runawayCRAborted       bool   // true once RUNAWAY_CR_LOOP_ABORT fired on this turn
 	onRunawayCR            func(streamType string, count int)
+	consecutiveHookDenials int             // consecutive PreToolUse hook denials in this turn
+	hookLoopAborted        bool            // true once BUILTIN_TOOL_LOOP_ABORTED fired on this turn
+	seenHookDeniedCallIDs  map[string]bool // deduplicates multiple tool_call_update frames per denied call
 	onFailedCancel         func(visibleTextLen int)
 	failedCancelOnce       sync.Once
 	midLine                bool // the streamed text currently ends inside a line

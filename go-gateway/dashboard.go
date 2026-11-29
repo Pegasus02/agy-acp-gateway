@@ -487,7 +487,7 @@ func FetchOfficialQuota(force bool) QuotaSnapshot {
 }
 
 // resolveIsolatedAgyHome returns a per-profile HOME directory whose .gemini resolves to pureDir
-// whenever pureDir/antigravity-cli/antigravity-oauth-token exists.
+// so leaf agy subprocesses never fall back to the host user's ~/.gemini even before OAuth login.
 //   - If pureDir is already named ".gemini" (e.g. child account workers), its parent directory is returned directly.
 //   - Otherwise, a sibling quota-home-<base> directory is created with an atomic .gemini -> absPure symlink so
 //     sibling profiles never collide and relative AGY_PURE_API_HOME paths never produce broken relative symlinks.
@@ -497,10 +497,6 @@ func resolveIsolatedAgyHome(pureDir string) string {
 	}
 	absPure, err := filepath.Abs(pureDir)
 	if err != nil || isWindowsCDrivePath(absPure) {
-		return ""
-	}
-	tokPath := filepath.Join(absPure, "antigravity-cli", "antigravity-oauth-token")
-	if !fileExists(tokPath) {
 		return ""
 	}
 	if filepath.Base(absPure) == ".gemini" {
@@ -576,7 +572,7 @@ func quotaCmdEnv(baseEnv []string) []string {
 		"GOGC=30",
 		"GOMEMLIMIT=120MiB",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
-		"AGY_CLI_DISABLE_AUTO_UPDATE=1",
+		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 		"HTTP_PROXY="+proxy,
 		"HTTPS_PROXY="+proxy,
 		"http_proxy="+proxy,
@@ -3117,6 +3113,11 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 	}
 	globalBurstW := effectiveGlobalBurstMaxLiveWorkers()
 
+	activeAgentMode := effectiveAgyAgentMode()
+	if se, ok := gw.engine().(*SharedAcpEngine); ok && se != nil {
+		activeAgentMode = se.ActiveAgentMode()
+	}
+
 	return map[string]any{
 		"now": time.Now().UTC().Format(time.RFC3339),
 		"gateway": map[string]any{
@@ -3125,6 +3126,9 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 			"port":                      GatewayPort,
 			"binary":                    PatchedAgyBin,
 			"agyVersion":                agyVersion,
+			"agentMode":                 activeAgentMode,
+			"agentModeConfig":           normalizeAgentModeConfig(snap.AgyAcpAgentMode),
+			"shadowBuiltinSkills":       snap.AgyAcpShadowBuiltinSkills,
 			"engineAlive":               engineAlive,
 			"binarySwitchPending":       binarySwitchPending,
 			"engine":                    "Go Native",

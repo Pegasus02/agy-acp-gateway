@@ -96,12 +96,12 @@ var (
 )
 
 type restoredConvRow struct {
-	convKey, sid, tenantKey, cwd, modelID, tier              string
-	toolFp, initToolsJSON, curToolsJSON, sysText, histFp     string
-	initSysText, initAppendPrompt, hibParkedJSON             string
-	clientID, clientLabel, protocol                          string
-	msgCnt, lastCached, lastDbIdx, lastGenIdx, reuses, rolls int
-	createdMs, updatedMs                                     int64
+	convKey, sid, tenantKey, cwd, modelID, tier                    string
+	toolFp, initToolsJSON, curToolsJSON, sysText, histFp           string
+	initSysText, initAppendPrompt, sessionAgentMode, hibParkedJSON string
+	clientID, clientLabel, protocol                                string
+	msgCnt, lastCached, lastDbIdx, lastGenIdx, reuses, rolls       int
+	createdMs, updatedMs                                           int64
 }
 
 var GlobalStore = &StateStore{}
@@ -299,6 +299,7 @@ CREATE TABLE IF NOT EXISTS known_gateway_sids (
 				{"cur_tools_json", "TEXT NOT NULL DEFAULT ''"},
 				{"init_system_text", "TEXT NOT NULL DEFAULT ''"},
 				{"init_append_prompt", "TEXT NOT NULL DEFAULT ''"},
+				{"session_agent_mode", "TEXT NOT NULL DEFAULT ''"},
 				{"hibernated_parked_json", "TEXT NOT NULL DEFAULT ''"},
 				{"last_gen_meta_idx", "INTEGER NOT NULL DEFAULT -1"},
 				{"client_id", "TEXT NOT NULL DEFAULT ''"},
@@ -627,6 +628,7 @@ func captureSessionSnapshot(s *AcpProjectSession) (SessionSnapshot, bool) {
 	sysText := s.SystemText
 	initSysText := s.InitialSystemText
 	initAppendPrompt := s.InitialAppendPrompt
+	sessionAgentMode := s.SessionAgentMode
 	hibParkedJSON := ""
 	if len(s.HibernatedParkedCalls) > 0 {
 		if b, err := json.Marshal(s.HibernatedParkedCalls); err == nil {
@@ -655,6 +657,7 @@ func captureSessionSnapshot(s *AcpProjectSession) (SessionSnapshot, bool) {
 		sysText:          sysText,
 		initSysText:      initSysText,
 		initAppendPrompt: initAppendPrompt,
+		sessionAgentMode: sessionAgentMode,
 		hibParkedJSON:    hibParkedJSON,
 		initToolsPtr:     initPtr,
 		initToolsLen:     initLen,
@@ -700,6 +703,7 @@ func captureSessionSnapshot(s *AcpProjectSession) (SessionSnapshot, bool) {
 		SystemText:           sysText,
 		InitSystemText:       initSysText,
 		InitAppendPrompt:     initAppendPrompt,
+		SessionAgentMode:     sessionAgentMode,
 		HibernatedParkedJSON: hibParkedJSON,
 		MsgCount:             msgCnt,
 		HistoryFp:            histFp,
@@ -722,10 +726,10 @@ func captureSessionSnapshot(s *AcpProjectSession) (SessionSnapshot, bool) {
 const upsertConversationSQL = `
 INSERT INTO conversations (
 	conv_key, agy_session_id, tenant_key, cwd, model_id, thought_level,
-	tool_fp, init_tools_json, cur_tools_json, system_text, init_system_text, init_append_prompt, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_gen_meta_idx,
+	tool_fp, init_tools_json, cur_tools_json, system_text, init_system_text, init_append_prompt, session_agent_mode, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_gen_meta_idx,
 	client_id, client_label, protocol,
 	session_reuses, compaction_rollovers, state, created_at_ms, updated_at_ms, hibernated_parked_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(conv_key) DO UPDATE SET
 	agy_session_id = excluded.agy_session_id,
 	tenant_key = excluded.tenant_key,
@@ -738,6 +742,7 @@ ON CONFLICT(conv_key) DO UPDATE SET
 	system_text = excluded.system_text,
 	init_system_text = CASE WHEN excluded.init_system_text != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.init_system_text ELSE conversations.init_system_text END,
 	init_append_prompt = CASE WHEN excluded.init_append_prompt != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.init_append_prompt ELSE conversations.init_append_prompt END,
+	session_agent_mode = CASE WHEN excluded.session_agent_mode != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.session_agent_mode ELSE conversations.session_agent_mode END,
 	msg_count = excluded.msg_count,
 	history_fp = excluded.history_fp,
 	last_cached_tok = excluded.last_cached_tok,
@@ -798,7 +803,7 @@ type sqlExecer interface {
 func snapshotExecArgs(snap SessionSnapshot) []any {
 	return []any{
 		snap.ConvKey, snap.SessionID, snap.TenantKey, snap.Cwd, snap.ModelID, snap.ThoughtLevel,
-		snap.ToolFingerprint, snap.InitToolsJSON, snap.CurToolsJSON, snap.SystemText, snap.InitSystemText, snap.InitAppendPrompt, snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastGenMetaIdx,
+		snap.ToolFingerprint, snap.InitToolsJSON, snap.CurToolsJSON, snap.SystemText, snap.InitSystemText, snap.InitAppendPrompt, snap.SessionAgentMode, snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastGenMetaIdx,
 		snap.ClientID, snap.ClientLabel, snap.Protocol,
 		snap.SessionReuses, snap.Rollovers, snap.State, snap.CreatedAtMs, snap.UpdatedAtMs, snap.HibernatedParkedJSON,
 	}
@@ -1280,7 +1285,7 @@ func scanRestoredConvRow(scan func(dest ...any) error) (restoredConvRow, error) 
 	var r restoredConvRow
 	err := scan(
 		&r.convKey, &r.sid, &r.tenantKey, &r.cwd, &r.modelID, &r.tier,
-		&r.toolFp, &r.initToolsJSON, &r.curToolsJSON, &r.sysText, &r.initSysText, &r.initAppendPrompt,
+		&r.toolFp, &r.initToolsJSON, &r.curToolsJSON, &r.sysText, &r.initSysText, &r.initAppendPrompt, &r.sessionAgentMode,
 		&r.msgCnt, &r.histFp, &r.lastCached, &r.lastDbIdx, &r.lastGenIdx,
 		&r.clientID, &r.clientLabel, &r.protocol,
 		&r.reuses, &r.rolls, &r.createdMs, &r.updatedMs, &r.hibParkedJSON,
@@ -1302,6 +1307,7 @@ func buildSessionFromRow(rDB *sql.DB, r restoredConvRow, backfills *[]genMetaBac
 		sess.InitialSystemText = r.sysText
 	}
 	sess.InitialAppendPrompt = r.initAppendPrompt
+	sess.SessionAgentMode = r.sessionAgentMode
 	if r.tenantKey != "" {
 		sess.TenantKey = r.tenantKey
 		sess.Codec.SetTenantKey(r.tenantKey)
@@ -1521,7 +1527,7 @@ func isUniqueSessionIDWithDB(rDB *sql.DB, sid string) bool {
 
 const selectRestoredConvPrefix = `
 SELECT c.conv_key, c.agy_session_id, c.tenant_key, c.cwd, c.model_id, c.thought_level,
-       c.tool_fp, c.init_tools_json, c.cur_tools_json, c.system_text, c.init_system_text, c.init_append_prompt,
+       c.tool_fp, c.init_tools_json, c.cur_tools_json, c.system_text, c.init_system_text, c.init_append_prompt, c.session_agent_mode,
        COALESCE(h.msg_count, c.msg_count),
        COALESCE(h.history_fp, c.history_fp),
        COALESCE(h.last_cached_tok, c.last_cached_tok),

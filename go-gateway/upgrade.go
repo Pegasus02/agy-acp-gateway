@@ -365,6 +365,7 @@ func federatedUpgradeEngineInfo() (map[string]any, bool) {
 var defaultBlockedAgyVersions = map[string]string{
 	"1.5.17": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
 	"1.5.18": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
+	"1.5.19": "agy#1890 (--agent 4x Gemini quota burn), agy#1872 & agy#1916",
 }
 
 func blockedAgyVersionReason(ver string) string {
@@ -472,10 +473,19 @@ func BuildUpgradePayload() map[string]any {
 	out["lastCheckError"] = extractUpgradeLastCheckError(raw, st, err)
 	runningVer := detectRunningAgyVersion(engInfo, raw)
 	blockedReason := blockedAgyVersionReason(runningVer)
+	cfg := gwcfg.Current()
+	activeAgentMode := GlobalEngine.ActiveAgentMode()
 	out["currentAgyVersion"] = runningVer
+	out["agentMode"] = activeAgentMode
+	out["agentModeConfig"] = normalizeAgentModeConfig(cfg.AgyAcpAgentMode)
+	out["shadowBuiltinSkills"] = cfg.AgyAcpShadowBuiltinSkills
 	out["currentVersionBlocked"] = blockedReason != ""
 	if blockedReason != "" {
-		out["blockedVersionWarning"] = fmt.Sprintf("当前运行 agy %s 属于已知受限版本 (%s)，建议回退至 1.5.16 或等待 1.5.19+", runningVer, blockedReason)
+		if activeAgentMode == AgentModeDefault {
+			out["blockedVersionWarning"] = fmt.Sprintf("当前运行 agy %s（Default Agent 1x 模式已规避 #1890 4x 扣额，但仍存在 %s）；如需长期维持最新可设 AGY_BLOCKED_VERSIONS=none，或切回 1.5.16", runningVer, blockedReason)
+		} else {
+			out["blockedVersionWarning"] = fmt.Sprintf("当前运行 agy %s 属于已知受限版本 (%s)，建议回退至 1.5.16 或切换 AGY_ACP_AGENT_MODE=auto/default", runningVer, blockedReason)
+		}
 	} else {
 		out["blockedVersionWarning"] = ""
 	}

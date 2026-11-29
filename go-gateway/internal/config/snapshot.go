@@ -86,6 +86,9 @@ type Snapshot struct {
 	UpgradeDirEnv                string
 	BlockedAgyVersionsRaw        string
 	BlockedAgyVersionsEnvSet     bool
+	AgyAcpAgentMode              string
+	AgyAcpShadowBuiltinSkills    bool
+	FakeAcpVersion               string
 	UpstreamProxy                string
 	ChildGoMemLimit              string
 	ChildGatewayGoMemLimit       string
@@ -500,6 +503,9 @@ func LoadFromEnv() *Snapshot {
 		UpgradeDirEnv:                strings.TrimSpace(os.Getenv("AGY_UPGRADE_DIR")),
 		BlockedAgyVersionsRaw:        blockedAgyVersionsRaw,
 		BlockedAgyVersionsEnvSet:     blockedAgyVersionsEnvSet,
+		AgyAcpAgentMode:              EnvStr("AGY_ACP_AGENT_MODE", "auto"),
+		AgyAcpShadowBuiltinSkills:    EnvBool("AGY_ACP_SHADOW_BUILTIN_SKILLS", false),
+		FakeAcpVersion:               strings.TrimSpace(os.Getenv("FAKE_ACP_VERSION")),
 		UpstreamProxy:                strings.TrimSpace(os.Getenv("AGY_UPSTREAM_PROXY")),
 		ChildGoMemLimit:              EnvStr("AGY_CHILD_GOMEMLIMIT", "150MiB"),
 		ChildGatewayGoMemLimit:       EnvStr("AGY_CHILD_GATEWAY_GOMEMLIMIT", "80MiB"),

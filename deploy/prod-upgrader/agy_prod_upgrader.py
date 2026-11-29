@@ -74,6 +74,7 @@ DEFAULT_VERIFY_DEFER_BACKOFF_SECS = (900, 1800, 3600)
 DEFAULT_BLOCKED_AGY_VERSIONS = {
     "1.5.17": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
     "1.5.18": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
+    "1.5.19": "agy#1890 (--agent 4x Gemini quota burn), agy#1872 & agy#1916",
 }
 VALID_ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VALID_PROXY_PRESET_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -275,13 +276,20 @@ def _extract_dir_agy_version(dirname):
     return first
 
 
-def blocked_agy_versions() -> dict[str, str]:
+def allow_blocked_env() -> bool:
+    return os.environ.get("AGY_ALLOW_BLOCKED_VERSIONS", "").strip() == "1"
+
+
+def blocked_agy_versions(allow_blocked: bool = False) -> dict[str, str]:
     """Return {version: reason} for agy releases blocked from auto-staging or applying.
 
+    - allow_blocked=True or AGY_ALLOW_BLOCKED_VERSIONS=1: returns {} (manual operator override).
     - AGY_BLOCKED_VERSIONS unset: returns DEFAULT_BLOCKED_AGY_VERSIONS.
     - AGY_BLOCKED_VERSIONS set to "" or "none" (case-insensitive): returns {} (operator override).
     - Otherwise parses comma-separated "<ver>" or "<ver>:<reason>" entries.
     """
+    if allow_blocked or allow_blocked_env():
+        return {}
     raw = os.environ.get("AGY_BLOCKED_VERSIONS")
     if raw is None:
         return dict(DEFAULT_BLOCKED_AGY_VERSIONS)
@@ -1912,7 +1920,8 @@ def _rollback_agy_candidate(cand, reason):
 
 def cmd_check(args):
     st = load_state()
-    blocked = blocked_agy_versions()
+    allow_blocked = bool(getattr(args, "allow_blocked", False))
+    blocked = blocked_agy_versions(allow_blocked=allow_blocked)
     if reconcile_agy_candidate(st, blocked=blocked, log_changes=True):
         save_state(st)
         prune_candidates(st)
@@ -2113,13 +2122,13 @@ def engine_info(key):
         return {}
 
 
-def apply_agy(st, cand):
-    blocked_reason = blocked_agy_reason(cand.get("version"))
+def apply_agy(st, cand, allow_blocked=False):
+    blocked_reason = blocked_agy_reason(cand.get("version"), blocked=blocked_agy_versions(allow_blocked=allow_blocked))
     if blocked_reason:
         ver = _normalize_agy_version(cand.get("version"))
         raise RuntimeError(
             f"refusing to apply blocked agy {ver}: {blocked_reason} "
-            '(set AGY_BLOCKED_VERSIONS="" or "none" to override)'
+            '(pass --allow-blocked or set AGY_BLOCKED_VERSIONS="" or "none" to override)'
         )
     stage = Path(cand["stage"])
     src = stage / "agy-acp-900k"
@@ -2134,9 +2143,9 @@ def apply_agy(st, cand):
     dest.mkdir(parents=True, exist_ok=True)
     os.chmod(dest, 0o755)
     tmp_bin = dest / f".agy-acp-900k.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    fd = os.open(tmp_bin, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
+    fd = os.open(tmp_bin, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o555)
     try:
-        os.fchmod(fd, 0o755)
+        os.fchmod(fd, 0o555)
         with src.open("rb") as rf, os.fdopen(fd, "wb") as wf:
             fd = -1
             shutil.copyfileobj(rf, wf)
@@ -2273,13 +2282,14 @@ def cmd_apply(args):
     approval = take_approval(cand)
     if not approval:
         return 0
+    allow_blocked = bool(getattr(args, "allow_blocked", False))
     if cand.get("kind") == "agy":
-        blocked_reason = blocked_agy_reason(cand.get("version"))
+        blocked_reason = blocked_agy_reason(cand.get("version"), blocked=blocked_agy_versions(allow_blocked=allow_blocked))
         if blocked_reason:
             ver = _normalize_agy_version(cand.get("version"))
             msg = (
                 f"refusing to apply blocked agy {ver}: {blocked_reason} "
-                '(set AGY_BLOCKED_VERSIONS="" or "none" to override)'
+                '(pass --allow-blocked or set AGY_BLOCKED_VERSIONS="" or "none" to override)'
             )
             log(msg)
             cand["state"] = "failed"
@@ -2294,7 +2304,7 @@ def cmd_apply(args):
     cand["approvedAt"] = approval.get("approvedAt")
     save_state(st)
     try:
-        ok = apply_agy(st, cand) if cand["kind"] == "agy" else apply_gateway(st, cand)
+        ok = apply_agy(st, cand, allow_blocked=allow_blocked) if cand["kind"] == "agy" else apply_gateway(st, cand)
     except Exception as exc:  # noqa: BLE001
         if cand.get("kind") == "agy" and cand.get("installed"):
             _rollback_agy_candidate(cand, f"{type(exc).__name__}: {str(exc)[:180]}")
@@ -2322,20 +2332,87 @@ def install_signal_handlers():
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
 
+def list_installed_agy_versions():
+    """Return installed data/agy/<ver>-<sha8> entries sorted newest-first with active indicator."""
+    if DATA.is_symlink() or AGY_DIR.is_symlink() or not AGY_DIR.is_dir():
+        return []
+    cur = current_agy_dir()
+    cur_name = cur.name if cur is not None else ""
+    out = []
+    for ent in sorted(AGY_DIR.iterdir(), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
+        if ent.is_symlink() or not ent.is_dir() or not INSTALLED_AGY_DIR_RE.fullmatch(ent.name):
+            continue
+        bin_path = ent / "agy-acp-900k"
+        if not bin_path.is_file() or bin_path.is_symlink():
+            continue
+        ver = _extract_dir_agy_version(ent.name)
+        reason = blocked_agy_reason(ver)
+        out.append({
+            "dir": ent.name,
+            "version": ver,
+            "current": ent.name == cur_name,
+            "blocked": bool(reason),
+            "blockedReason": reason or "",
+        })
+    return out
+
+
+def cmd_switch(args):
+    """Manually switch data/agy/current symlink to an installed <ver> or <ver>-<sha8> directory."""
+    target = str(getattr(args, "target", "") or "").strip()
+    allow_blocked = bool(getattr(args, "allow_blocked", False))
+    if not target:
+        raise RuntimeError("switch requires a target version or installed directory name (e.g. 1.5.16)")
+    installed = list_installed_agy_versions()
+    norm_target = _normalize_agy_version(target)
+    chosen = None
+    for item in installed:
+        if item["dir"] == target or item["version"] == norm_target:
+            chosen = item
+            break
+    if not chosen:
+        avail = ", ".join(f"{x['version']} ({x['dir']})" for x in installed) or "none"
+        raise RuntimeError(f"installed agy version {target!r} not found under {AGY_DIR}; available: {avail}")
+    blocked_reason = blocked_agy_reason(chosen["version"], blocked=blocked_agy_versions(allow_blocked=allow_blocked))
+    if blocked_reason:
+        raise RuntimeError(
+            f"refusing to switch to blocked agy {chosen['version']}: {blocked_reason} "
+            '(pass --allow-blocked or set AGY_BLOCKED_VERSIONS=none to override)'
+        )
+    dest = AGY_DIR / chosen["dir"]
+    switch_current(dest)
+    st = load_state()
+    reconcile_agy_candidate(st, blocked=blocked_agy_versions(allow_blocked=allow_blocked), log_changes=True)
+    st["lastCheckNote"] = f"manually switched agy symlink to {chosen['dir']}"
+    save_state(st)
+    log(f"manually switched data/agy/current -> {chosen['dir']} (gateway will hot-swap when idle)")
+    print(json.dumps({"ok": True, "switchedTo": chosen["dir"], "version": chosen["version"]}, ensure_ascii=False))
+    return 0
+
+
 def main():
     install_signal_handlers()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check")
     c.add_argument("--force", action="store_true", help="test even when the latest release is not newer")
-    sub.add_parser("apply")
+    c.add_argument("--allow-blocked", action="store_true", help="override DEFAULT_BLOCKED_AGY_VERSIONS for manual testing/staging")
+    a = sub.add_parser("apply")
+    a.add_argument("--allow-blocked", action="store_true", help="override DEFAULT_BLOCKED_AGY_VERSIONS when applying a manually staged release")
     sub.add_parser("status")
+    sub.add_parser("versions")
+    sw = sub.add_parser("switch", help="manually switch data/agy/current symlink between installed versions (e.g. 1.5.16 or 1.5.19)")
+    sw.add_argument("target", help="installed version (e.g. 1.5.16) or directory name (e.g. 1.5.16-8996aedf)")
+    sw.add_argument("--allow-blocked", action="store_true", help="allow switching to a version in DEFAULT_BLOCKED_AGY_VERSIONS")
     args = ap.parse_args()
     if args.cmd == "status":
         print(json.dumps(current_state(), ensure_ascii=False, indent=2))
         return 0
+    if args.cmd == "versions":
+        print(json.dumps({"installed": list_installed_agy_versions()}, ensure_ascii=False, indent=2))
+        return 0
     with lock():
-        return {"check": cmd_check, "apply": cmd_apply}[args.cmd](args)
+        return {"check": cmd_check, "apply": cmd_apply, "switch": cmd_switch}[args.cmd](args)
 
 
 if __name__ == "__main__":

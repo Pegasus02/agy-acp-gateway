@@ -714,6 +714,10 @@ func ensureStrictModeDir(dir string, perm os.FileMode) error {
 //   - local cache/onboarding.json (NEVER shares conversations/ or plugin_data/)
 //   - empty-home (0500), empty-cwd (0500), tmp (0700), w (0300)
 func ensureMediaRelayHome(pureHome string) (string, error) {
+	return ensureMediaRelayHomeForMode(pureHome, effectiveAgyAgentMode())
+}
+
+func ensureMediaRelayHomeForMode(pureHome, agentMode string) (string, error) {
 	cleanPure := strings.TrimSpace(pureHome)
 	if cleanPure == "" || isWindowsCDrivePath(cleanPure) {
 		return "", errors.New("PureApiHome is unset or points to restricted path")
@@ -735,6 +739,11 @@ func ensureMediaRelayHome(pureHome string) (string, error) {
 	}
 	writeMediaRelayAgentPlugin(mediaHome)
 	seedDefaultCliProject(filepath.Join(mediaHome, "config", "projects", "default-cli-project.json"))
+	isDefaultMode := agentMode == AgentModeDefault
+	if err := syncDefaultAgentHooksFile(mediaHome, isDefaultMode, true); err != nil {
+		return "", fmt.Errorf("failed to sync media-relay PreToolUse hooks.json: %w", err)
+	}
+	syncBuiltinSkillShadows(mediaHome, isDefaultMode && gwcfg.Current().AgyAcpShadowBuiltinSkills)
 
 	srcAppDir := filepath.Join(absPure, DefaultAppDataDirName)
 	dstAppDir := filepath.Join(mediaHome, MediaRelayAppDataDirName)
@@ -1536,6 +1545,19 @@ func (l *mediaRelaySessionListener) HandleSessionUpdate(u map[string]any) {
 			return
 		}
 		if hasConflict || (toolName != "" && toolName != "read_file") || (kind != "" && kind != "read") {
+			// In Default Agent 1x mode, the 161B PreToolUse hook blocks non-read_file tools before
+			// execution and lets the model self-heal in-turn; ignore already-denied updates while
+			// preserving hard violation gates for any pending/in_progress/completed execution.
+			if !hasConflict && isHookDeniedToolUpdate(u) {
+				l.mu.Unlock()
+				LogEvent("MEDIA_RELAY_HOOK_DENIED_TOOL", "Ignored PreToolUse hook-denied non-read_file tool update in ws-media", map[string]any{
+					"sessionId": l.sid,
+					"toolName":  toolName,
+					"kind":      kind,
+					"status":    status,
+				})
+				return
+			}
 			reason := fmt.Sprintf("unexpected tool_call %q (kind=%q) in session/update", toolName, kind)
 			l.triggerViolationLocked("MEDIA_RELAY_UNEXPECTED_AUTO_ALLOW", reason, strings.Join(paths, ","), toolName)
 			l.mu.Unlock()
@@ -1902,14 +1924,24 @@ func (gs *GatewayServer) RunMediaRelayTurn(
 	}
 	defer releaseEng()
 
+	mediaMode := eng.ActiveAgentMode()
 	newParams := map[string]any{
 		"cwd":        evalReqDir,
 		"mcpServers": []any{},
 	}
-	if trimmedSys := strings.TrimSpace(sysText); trimmedSys != "" {
+	trimmedSys := strings.TrimSpace(sysText)
+	appendMediaSys := trimmedSys
+	if mediaMode == AgentModeDefault {
+		if appendMediaSys != "" {
+			appendMediaSys = mediaRelayDefaultSystemInstructions + "\n\n" + appendMediaSys
+		} else {
+			appendMediaSys = mediaRelayDefaultSystemInstructions
+		}
+	}
+	if appendMediaSys != "" {
 		newParams["_meta"] = map[string]any{
 			"antigravity": map[string]any{
-				"systemPrompt": map[string]any{"append": trimmedSys},
+				"systemPrompt": map[string]any{"append": appendMediaSys},
 			},
 		}
 	}
@@ -1991,6 +2023,9 @@ func (gs *GatewayServer) RunMediaRelayTurn(
 		_ = setAndVerifySessionConfigOptionWith(eng, sid, "use_g1_credits", "true", configOptionTimeout)
 	}
 
+	if mediaMode == AgentModeDefault {
+		promptBlocks = escapeAcpPromptBlocksForDefaultAgent(promptBlocks)
+	}
 	var rpcErr error
 	promptResRaw, rpcErr = eng.RPCWithActivity(turnCtx, "session/prompt", map[string]any{
 		"sessionId": sid,
