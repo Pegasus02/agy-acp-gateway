@@ -4205,8 +4205,10 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 							s.recordHibernatedParkedCallsLocked()
 							s.mu.Unlock()
 							imageHandoffMeta = s.snapshotHibernatedParkedCalls()
-							rolloverParked("rollover_tool_result_images", "parked_tool_result_images",
-								"Transferring completed parked tool results with new images to a native ACP prompt")
+							if !s.HibernateWorker("parked_image_handoff", true) {
+								return TurnResult{}, fmt.Errorf("could not suspend parked prompt for image handoff")
+							}
+							hasParked = false
 						} else {
 							if err := s.applyParkedResumeModelSelection(sel); err != nil {
 								return TurnResult{}, err

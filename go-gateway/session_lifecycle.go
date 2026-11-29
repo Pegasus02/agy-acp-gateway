@@ -1576,6 +1576,7 @@ func (s *AcpProjectSession) hibernateWorker(reason string, force bool, expectSid
 	keepResumeState := (!force ||
 		strings.HasPrefix(reason, "reap_orphan_parked") ||
 		reason == "parked_tier_degrade" ||
+		reason == "parked_image_handoff" ||
 		reason == "compaction_pending_preempt" ||
 		reason == "compaction_pending_relay_pause" ||
 		isMemoryGovernorHibernateReason(reason)) &&

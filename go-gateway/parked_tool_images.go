@@ -54,6 +54,11 @@ func (s *AcpProjectSession) rememberParkedToolImages(sid string, blocks []map[st
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.SessionID == sid && sid != "" {
+		if s.parkedImageSessionID == sid {
+			for digest := range s.parkedImageLabels {
+				labels[digest] = struct{}{}
+			}
+		}
 		s.parkedImageSessionID = sid
 		s.parkedImageLabels = labels
 	}

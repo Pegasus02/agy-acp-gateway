@@ -102,7 +102,7 @@ func TestV2321A1ParkedToolResultImageDeliveredViaACP(t *testing.T) {
 		t.Fatalf("invalid image in parked tool_result expected 400, got %d: %s", badCode, badRaw)
 	}
 
-	// Turn 2b: valid PNG inside parked tool_result must roll over cleanly and deliver native ACP ImageContentBlock.
+	// Turn 2b: valid PNG inside parked tool_result must deliver native ACP ImageContentBlock.
 	validPNG := validTestPNGBase64()
 	turn2Msgs := []map[string]any{
 		turn1Msgs[0],
@@ -150,7 +150,7 @@ func TestV2321A1ParkedToolResultImageDeliveredViaACP(t *testing.T) {
 		t.Fatalf("missing ACP session ID in image response: %s", raw2)
 	}
 	msgs := append(turn3Msgs, map[string]any{"role": "assistant", "content": "FAKE_OK"})
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		msgs = append(msgs, map[string]any{"role": "user", "content": "[FAKE_TOOL_CALL_IMAGE_VERIFY] [FAKE_REPEAT_IMAGE_READ] take the same screenshot"})
 		code, call, raw := post(msgs)
 		if code != http.StatusOK || call["stop_reason"] != "tool_use" {
@@ -171,7 +171,12 @@ func TestV2321A1ParkedToolResultImageDeliveredViaACP(t *testing.T) {
 			{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": validPNG}},
 		}
 		want := "MCP_IMAGE_REFERENCE_OK sid=" + sessionID
-		if i == 2 {
+		if i == 1 {
+			payload[0]["text"] = "screenshot captured [FAKE_TOOL_CALL_IMAGE_VERIFY]"
+			payload[1]["source"] = map[string]any{"type": "base64", "media_type": "image/jpeg", "data": validTestJPEGBase64()}
+			want = "ACP_PROMPT_IMAGES=1 mimes=image/jpeg sid=" + sessionID
+		}
+		if i == 3 {
 			payload = payload[:1]
 			want = "MCP_NO_IMAGE_RETURNED"
 		}
