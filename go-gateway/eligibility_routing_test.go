@@ -7,54 +7,35 @@ import (
 	"time"
 )
 
-func TestRegionEligibilityErrorDoesNotTripToSOrBlockRouting(t *testing.T) {
+const regionEligibilityErr = "exit status 1: error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location."
+
+// 额度探测（/usage）返回地区/资格类错误时，只能视为「额度未知」：
+// 不得置 tosTripped、不得写 authErrorUntil、不得加 family cooldown、不得把账号剔出路由候选。
+// 这类错误只说明探测经当前出口读不到额度，不代表 ToS 违规，也不代表 OAuth 凭据失效。
+func TestRegionEligibilityErrorOnQuotaProbeDoesNotBlock(t *testing.T) {
 	am, _ := setupRound3AccountTestEnv(t)
 	now := time.Now()
-	const regionErr = "exit status 1: error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location."
 
-	// 1. Quota sync (/usage) returning regional eligibility error must NOT set tosTripped or authErrorUntil.
-	am.RecordQuotaSyncOutcome("acct-b", regionErr)
+	am.RecordQuotaSyncOutcome("acct-b", regionEligibilityErr)
 
 	accB, ok := am.GetAccount("acct-b")
 	if !ok {
 		t.Fatal("expected acct-b to exist")
 	}
 	if blocked, state, reason, _ := am.isAccountHardBlocked("acct-b", now); blocked {
-		t.Fatalf("regional eligibility error must not hard-block acct-b, got state=%q reason=%q", state, reason)
+		t.Fatalf("quota-probe regional eligibility error must not hard-block acct-b, got state=%q reason=%q", state, reason)
 	}
 	if hv := am.BuildAccountHealthView(accB, true, 0, now); hv.State != "healthy" {
-		t.Fatalf("expected acct-b health state=healthy after regional eligibility error, got %+v", hv)
+		t.Fatalf("expected acct-b health state=healthy after quota-probe regional eligibility error, got %+v", hv)
 	}
 
-	// 2. RecordAccountOutcome with 503/tos_circuit_breaker or 401/403 carrying the regional eligibility error
-	// must NOT trip tosTripped, must NOT set 30m authErrorUntil, and must NOT apply family cooldown.
-	am.RecordAccountOutcome("acct-b", "gemini-4-neon", http.StatusServiceUnavailable, "tos_circuit_breaker", "", regionErr)
-	am.RecordAccountOutcome("acct-b", "gemini-4-neon", http.StatusServiceUnavailable, "tos_circuit_breaker", "", regionErr)
-	am.RecordAccountOutcome("acct-b", "gemini-4-neon", http.StatusUnauthorized, "authentication_error", "", regionErr)
-	am.RecordAccountOutcome("acct-b", "gemini-4-neon", http.StatusForbidden, "permission_denied", "", regionErr)
-
-	am.healthMu.RLock()
-	stB := am.healthStates["acct-b"]
-	am.healthMu.RUnlock()
-	if stB != nil {
-		if stB.tosTripped {
-			t.Fatalf("expected tosTripped=false for regional eligibility error, got reason=%q", stB.tosReason)
-		}
-		if !stB.authErrorUntil.IsZero() {
-			t.Fatalf("expected authErrorUntil=zero for regional eligibility error, got until=%v reason=%q", stB.authErrorUntil, stB.authErrorReason)
-		}
-		if len(stB.familyCooldowns) != 0 {
-			t.Fatalf("expected no family cooldown for regional eligibility error, got %+v", stB.familyCooldowns)
-		}
-	}
-
-	// 3. Quota stays unknown (exhausted=false, default remFrac=0.5) when /usage cannot read quota.
+	// 额度保持 unknown（exhausted=false, remFrac 默认 0.5），不加额外惩罚。
 	exhausted, remFrac, _ := am.evaluateAccountQuota(accB, 0, "gemini-4-neon", now)
 	if exhausted || remFrac != 0.5 {
 		t.Fatalf("expected unknown quota semantics (exhausted=false, remFrac=0.5), got exhausted=%v remFrac=%v", exhausted, remFrac)
 	}
 
-	// 4. Disable primary and acct-c so acct-b is the only enabled candidate; routing MUST still pick acct-b.
+	// 只剩 acct-b 可用时，路由必须仍然选中它。
 	if _, err := am.PerformAccountActionEx(AccountActionRequest{AccountID: "primary", Action: "disable"}); err != nil {
 		t.Fatalf("disable primary: %v", err)
 	}
@@ -64,32 +45,54 @@ func TestRegionEligibilityErrorDoesNotTripToSOrBlockRouting(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 	pick := am.ResolveTargetAccountEx(req, "gemini-4-neon", ResolveOptions{})
 	if pick.DenyErr != nil {
-		t.Fatalf("expected acct-b to remain routable after regional eligibility error, got deny=%v", pick.DenyErr)
+		t.Fatalf("expected acct-b to remain routable after quota-probe regional eligibility error, got deny=%v", pick.DenyErr)
 	}
 	if pick.Account.ID != "acct-b" {
 		t.Fatalf("expected routing to pick acct-b, got %q", pick.Account.ID)
 	}
 }
 
+// 真实请求路径（RecordAccountOutcome）必须保持改动前的判定逻辑：
+// 地区措辞不改变 503/401 的既有分类，否则等于放宽了真实请求侧的安全边界。
+func TestRealRequestPathKeepsOriginalClassificationForRegionText(t *testing.T) {
+	now := time.Now()
+
+	// 503 + tos_circuit_breaker：即便错误正文里带地区措辞，仍按原逻辑熔断。
+	am, _ := setupRound3AccountTestEnv(t)
+	am.RecordAccountOutcome("acct-b", "gemini-4-neon", http.StatusServiceUnavailable, "tos_circuit_breaker", "", regionEligibilityErr)
+	if blocked, state, _, _ := am.isAccountHardBlocked("acct-b", now); !blocked || state != "tos_tripped" {
+		t.Fatalf("real request path must keep original tos classification, got blocked=%v state=%q", blocked, state)
+	}
+
+	// 401：即便错误正文里带地区措辞，仍按改动前的既有分类处理。原文包含 "not eligible"，
+	// 会先命中 isToSOrBanError 的通用关键字而归类为 ban（这是改动前就存在的行为，本次不动）。
+	am2, _ := setupRound3AccountTestEnv(t)
+	am2.RecordAccountOutcome("acct-c", "gemini-4-neon", http.StatusUnauthorized, "authentication_error", "", regionEligibilityErr)
+	if blocked, state, _, _ := am2.isAccountHardBlocked("acct-c", now); !blocked || state != "tos_tripped" {
+		t.Fatalf("real request path must keep original classification, got blocked=%v state=%q", blocked, state)
+	}
+}
+
+// 真实 ToS 熔断与真实鉴权失败的行为不得被本次放宽影响。
 func TestRealToSCircuitBreakerAndAuthErrorsUnchanged(t *testing.T) {
 	am, _ := setupRound3AccountTestEnv(t)
 	now := time.Now()
 
-	// Real tos_circuit_breaker must still trip st.tosTripped and hard-block the account.
+	// 真实 tos_circuit_breaker 仍要熔断并硬排除。
 	am.RecordAccountOutcome("acct-b", "gemini-4-neon", http.StatusServiceUnavailable, "tos_circuit_breaker", "", "Antigravity ToS circuit breaker tripped: This service has been disabled in this account")
 	blocked, state, _, _ := am.isAccountHardBlocked("acct-b", now)
 	if !blocked || state != "tos_tripped" {
 		t.Fatalf("expected real tos_circuit_breaker to hard-block as tos_tripped, got blocked=%v state=%q", blocked, state)
 	}
 
-	// Non-region ineligibility / ban from /usage must still trip tosTripped.
+	// /usage 返回的封号类错误仍要熔断。
 	am.RecordQuotaSyncOutcome("primary", "exit status 1: Account has been disabled by administrator")
 	blockedPrim, statePrim, _, _ := am.isAccountHardBlocked("primary", now)
 	if !blockedPrim || statePrim != "tos_tripped" {
 		t.Fatalf("expected real /usage ban to hard-block primary as tos_tripped, got blocked=%v state=%q", blockedPrim, statePrim)
 	}
 
-	// Real auth error must still set 30m authErrorUntil.
+	// 真实 401 仍要写 30 分钟 authErrorUntil。
 	am.RecordAccountOutcome("acct-c", "gemini-4-neon", http.StatusUnauthorized, "authentication_error", "", "invalid_grant: login required")
 	blockedC, stateC, _, _ := am.isAccountHardBlocked("acct-c", now)
 	if !blockedC || stateC != "auth_error" {

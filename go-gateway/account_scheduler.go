@@ -1012,9 +1012,6 @@ func isRegionEligibilityError(errMsg string) bool {
 }
 
 func isToSOrBanError(statusCode int, errType, errMsg string) bool {
-	if isRegionEligibilityError(errMsg) {
-		return false
-	}
 	low := strings.ToLower(errType + " " + errMsg)
 	for _, needle := range []string{
 		"tos_circuit_breaker",
@@ -1055,9 +1052,6 @@ func isToSOrBanError(statusCode int, errType, errMsg string) bool {
 }
 
 func isAuthErrorMessage(errMsg string) bool {
-	if isRegionEligibilityError(errMsg) {
-		return false
-	}
 	low := strings.ToLower(errMsg)
 	for _, needle := range []string{
 		"authentication required",
@@ -1086,9 +1080,6 @@ func isAuthErrorMessage(errMsg string) bool {
 }
 
 func isAccountAuthFailure(statusCode int, errType, errMsg string) bool {
-	if isRegionEligibilityError(errMsg) {
-		return false
-	}
 	if statusCode == http.StatusUnauthorized {
 		return true
 	}
@@ -1239,13 +1230,6 @@ func (am *AccountManager) RecordAccountOutcome(accountID, canonicalModelID strin
 	if statusCode == http.StatusBadRequest || statusCode == http.StatusNotFound ||
 		statusCode == http.StatusRequestEntityTooLarge || statusCode == http.StatusUnprocessableEntity ||
 		statusCode == 499 {
-		am.healthMu.Unlock()
-		return
-	}
-
-	// Regional/location eligibility errors mean quota/eligibility probing is unavailable from this egress
-	// region (quota unknown), not a ToS ban, OAuth failure, or routing outage.
-	if isRegionEligibilityError(errMsg) {
 		am.healthMu.Unlock()
 		return
 	}
