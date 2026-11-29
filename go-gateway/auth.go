@@ -260,7 +260,9 @@ func requestKey(r *http.Request) string {
 
 // checkAPIAuth guards /v1/* and /v1beta/*. Returns false after writing a 401.
 func checkAPIAuth(w http.ResponseWriter, r *http.Request) bool {
-	if authConfigErr == nil && GlobalClientKeys.LoadError() == nil && (!dataPlaneAuthEnabled() || keyMatches(requestKey(r))) {
+	candidate := requestKey(r)
+	if authConfigErr == nil && GlobalClientKeys.LoadError() == nil && !dashboardPasswordMatches(candidate) &&
+		(!dataPlaneAuthEnabled() || keyMatches(candidate)) {
 		return true
 	}
 	if r != nil && r.URL != nil && strings.HasPrefix(r.URL.Path, "/v1beta/") {
@@ -287,7 +289,7 @@ func checkDashboardAuth(w http.ResponseWriter, r *http.Request) bool {
 		isLoopbackRemoteAddr(r.RemoteAddr) && childLoopbackKeyMatches(cand) {
 		return true
 	}
-	if _, isClientKey := GlobalClientKeys.Lookup(cand); !isClientKey {
+	if !looksLikeClientKey(cand) {
 		switch {
 		case dashboardPasswordConfigured():
 			allowed = dashboardPasswordMatches(cand)
