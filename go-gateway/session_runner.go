@@ -4595,7 +4595,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	buildBlocks := func(buildCtx context.Context, unseen []map[string]any, rollover bool, transcriptCap int, model *ModelInfo) ([]map[string]any, error) {
 		if imageHandoff {
 			buildCtx = promptBuildCtx
-			const imageHandoffHistoryBytes = 32 * 1024
+			const imageHandoffHistoryBytes = 512 * 1024
 			if transcriptCap <= 0 || transcriptCap > imageHandoffHistoryBytes {
 				transcriptCap = imageHandoffHistoryBytes
 			}
