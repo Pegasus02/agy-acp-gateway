@@ -262,7 +262,7 @@ func requestKey(r *http.Request) string {
 func checkAPIAuth(w http.ResponseWriter, r *http.Request) bool {
 	candidate := requestKey(r)
 	if authConfigErr == nil && GlobalClientKeys.LoadError() == nil && !dashboardPasswordMatches(candidate) &&
-		(!dataPlaneAuthEnabled() || keyMatches(candidate)) {
+		((!dataPlaneAuthEnabled() && !looksLikeClientKey(candidate)) || keyMatches(candidate)) {
 		return true
 	}
 	if r != nil && r.URL != nil && strings.HasPrefix(r.URL.Path, "/v1beta/") {

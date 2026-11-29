@@ -86,7 +86,7 @@ func TestRealToSCircuitBreakerAndAuthErrorsUnchanged(t *testing.T) {
 	}
 
 	// /usage 返回的封号类错误仍要熔断。
-	am.RecordQuotaSyncOutcome("primary", "exit status 1: Account has been disabled by administrator")
+	am.RecordQuotaSyncOutcome("primary", "exit status 1: Eligibility check failed: Account has been disabled by administrator in this region")
 	blockedPrim, statePrim, _, _ := am.isAccountHardBlocked("primary", now)
 	if !blockedPrim || statePrim != "tos_tripped" {
 		t.Fatalf("expected real /usage ban to hard-block primary as tos_tripped, got blocked=%v state=%q", blockedPrim, statePrim)

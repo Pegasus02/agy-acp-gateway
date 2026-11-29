@@ -983,19 +983,22 @@ func (am *AccountManager) RecordAccountFailoverOut(accountID string) {
 // These indicate quota/eligibility probing is unavailable from the current egress location (quota unknown),
 // NOT a ToS ban or OAuth credential failure.
 func isRegionEligibilityError(errMsg string) bool {
-	low := strings.ToLower(strings.TrimSpace(errMsg))
-	if low == "" {
+	message := strings.ToLower(errMsg)
+	if !strings.Contains(message, "eligibility check failed") {
 		return false
 	}
-	if strings.Contains(low, "not currently available in your location") ||
-		strings.Contains(low, "not available in your location") ||
-		strings.Contains(low, "location is not supported") ||
-		strings.Contains(low, "region is not supported") {
-		return true
-	}
-	if strings.Contains(low, "eligibility check failed") &&
-		(strings.Contains(low, "location") || strings.Contains(low, "region") || strings.Contains(low, "country")) {
-		return true
+	for _, phrase := range []string{
+		"not currently available in your location",
+		"not available in your location",
+		"not available in your region",
+		"not available in your country",
+		"location is not supported",
+		"region is not supported",
+		"country is not supported",
+	} {
+		if strings.Contains(message, phrase) {
+			return true
+		}
 	}
 	return false
 }
