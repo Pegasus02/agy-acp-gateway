@@ -105,6 +105,7 @@ var (
 	PdfTextFastpathEnabled         = bootSnap.PdfTextFastpathEnabled
 	pdfTextFastpathEnabledBoot     = bootSnap.PdfTextFastpathEnabled
 	ConvKeepDays                   = bootSnap.ConvKeepDays
+	ConvMaxMB                      = bootSnap.ConvMaxMB
 	AcpLogKeepDays                 = bootSnap.AcpLogKeepDays
 	AcpLogMaxMB                    = bootSnap.AcpLogMaxMB
 	EngineIdleGrace                = time.Duration(maxInt(bootSnap.EngineIdleGraceSec, 0)) * time.Second
@@ -599,6 +600,7 @@ func initConfig() {
 	pdfTextFastpathEnabledBoot = s.PdfTextFastpathEnabled
 	mediaRelayLimiter.Reset(s.MediaRelayMaxConcurrency)
 	ConvKeepDays = s.ConvKeepDays
+	ConvMaxMB = s.ConvMaxMB
 	AcpLogKeepDays = s.AcpLogKeepDays
 	AcpLogMaxMB = s.AcpLogMaxMB
 	EngineIdleGrace = time.Duration(maxInt(s.EngineIdleGraceSec, 0)) * time.Second

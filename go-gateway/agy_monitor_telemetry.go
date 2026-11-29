@@ -673,9 +673,15 @@ func evaluateStickyEscalationFromEvents(accountID string, events []agyMonitorEve
 	if now.IsZero() {
 		now = time.Now()
 	}
+	bootAt := getMonitorProcessStartAt()
+	bootSec := int64(0)
+	if !bootAt.IsZero() {
+		bootSec = bootAt.Unix()
+	}
 	minSec := now.Add(-monitorStickyEscalationWindow).Unix()
 	maxSec := now.Add(time.Minute).Unix()
 	count := 0
+	postBootCount := 0
 	var lastSec int64
 	for _, ev := range events {
 		if ev.TsSec < minSec || ev.TsSec > maxSec {
@@ -683,6 +689,9 @@ func evaluateStickyEscalationFromEvents(accountID string, events []agyMonitorEve
 		}
 		if strings.Contains(strings.ToLower(strings.TrimSpace(ev.Monitor)), "severe_internal_risks") {
 			count++
+			if bootAt.IsZero() || ev.TsSec >= bootSec {
+				postBootCount++
+			}
 			if ev.TsSec > lastSec {
 				lastSec = ev.TsSec
 			}
@@ -690,7 +699,7 @@ func evaluateStickyEscalationFromEvents(accountID string, events []agyMonitorEve
 	}
 	if count > 0 {
 		tripped := !MonitorTripUntil(accountID, now).IsZero()
-		recordMonitorStickyEscalationCount(accountID, count, time.Unix(lastSec, 0), now, tripped)
+		recordMonitorStickyEscalationWithContext(accountID, count, count, postBootCount, time.Unix(lastSec, 0), now, tripped)
 	}
 	return count
 }
@@ -739,7 +748,9 @@ func attachAgyMonitorQuotaDeduction(quota *QuotaSnapshot, logDir string, now tim
 		}
 		return
 	}
-	evaluateStickyEscalationFromEvents(currentProcessAccountID(), events, now)
+	if isChildAccountWorker() || !isMonitorTripWatcherRunning() {
+		evaluateStickyEscalationFromEvents(currentProcessAccountID(), events, now)
+	}
 
 	nowSec := now.Unix()
 	var readUnix int64

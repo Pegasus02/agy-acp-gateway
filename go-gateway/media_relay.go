@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -645,29 +647,100 @@ func mediaRelayHomeDir() string {
 	return filepath.Join(PureApiHome, MediaRelayHomeSubdir)
 }
 
-func writeAtomicPrivateFile(path string, content []byte) error {
+func writeAllBytes(f *os.File, content []byte) error {
+	for len(content) > 0 {
+		n, err := f.Write(content)
+		if n > 0 {
+			content = content[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func syncDirBestEffort(dir string) {
+	if dir == "" || runtime.GOOS == "windows" {
+		return
+	}
+	df, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = df.Sync()
+	_ = df.Close()
+}
+
+func writeAtomicFileWithPerm(path string, content []byte, perm os.FileMode, allowReplaceSymlink bool) error {
 	if path == "" || isWindowsCDrivePath(path) {
 		return errors.New("invalid or restricted path")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	dir := filepath.Dir(path)
+	if dir == "" || isWindowsCDrivePath(dir) {
+		return errors.New("invalid or restricted parent directory")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	// Replace even if an existing symlink or file differs.
-	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm() == 0600 {
-		if existing, rErr := os.ReadFile(path); rErr == nil && bytes.Equal(existing, content) {
-			return nil
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if !allowReplaceSymlink {
+				return fmt.Errorf("refusing to replace symlink: %s", path)
+			}
+		} else if fi.IsDir() {
+			return fmt.Errorf("cannot overwrite directory: %s", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%d.%d", path, os.Getpid(), time.Now().UnixNano(), isolatedTmpSeq.Add(1))
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := writeAllBytes(f, content); err != nil {
+		cleanup()
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(perm); err != nil {
+			cleanup()
+			return err
 		}
 	}
-	tmpPath := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), isolatedTmpSeq.Add(1))
-	if err := os.WriteFile(tmpPath, content, 0600); err != nil {
+	if err := f.Sync(); err != nil {
+		cleanup()
 		return err
 	}
-	_ = os.Chmod(tmpPath, 0600)
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if !allowReplaceSymlink {
+		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("refusing to replace symlink: %s", path)
+		}
+	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	syncDirBestEffort(dir)
 	return nil
+}
+
+func writeAtomicPrivateFile(path string, content []byte) error {
+	return writeAtomicFileWithPerm(path, content, 0600, true)
 }
 
 func writeMediaRelayAgentPlugin(mediaHome string) {

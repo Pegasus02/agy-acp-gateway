@@ -124,22 +124,27 @@ func notifySessionWarn(ctx context.Context, s *AcpProjectSession) {
 }
 
 type GatewayServer struct {
-	Engine              acp.Engine
-	Store               gwstore.SessionStore
-	stopReaper          chan struct{}
-	reaperDone          chan struct{}
-	closeOnce           sync.Once
-	workerAdmitMu       sync.Mutex
-	activeProbeWorkers  atomic.Int32
-	mu                  sync.RWMutex
-	sessions            map[string]*AcpProjectSession
-	tenants             map[string]*AcpProjectSession
-	reqCounter          atomic.Int64
+	Engine                acp.Engine
+	Store                 gwstore.SessionStore
+	stopReaper            chan struct{}
+	reaperDone            chan struct{}
+	closeOnce             sync.Once
+	workerAdmitMu         sync.Mutex
+	activeProbeWorkers    atomic.Int32
+	mu                    sync.RWMutex
+	sessions              map[string]*AcpProjectSession
+	tenants               map[string]*AcpProjectSession
+	cleaningSids          map[string]bool
+	cleanupRunning        atomic.Bool
+	cleanupMu             sync.Mutex
+	cleanupClosed         bool
+	cleanupWg             sync.WaitGroup
+	reqCounter            atomic.Int64
 	lastConvCleanupUnix   atomic.Int64
 	lastDbCompactUnix     atomic.Int64
 	lastWalCheckpointUnix atomic.Int64
 	engineIdleSinceNs     atomic.Int64
-	shuttingDown        atomic.Bool
+	shuttingDown          atomic.Bool
 }
 
 // IsShuttingDown reports whether BeginShutdown has been triggered.
@@ -343,11 +348,13 @@ func NewGatewayServerWithDeps(eng acp.Engine, st gwstore.SessionStore) *GatewayS
 		GlobalStore.Init(GatewayStateDB)
 	}
 	gs := &GatewayServer{
-		Engine:     eng,
-		Store:      st,
-		stopReaper: make(chan struct{}), reaperDone: make(chan struct{}),
-		sessions: make(map[string]*AcpProjectSession),
-		tenants:  make(map[string]*AcpProjectSession),
+		Engine:       eng,
+		Store:        st,
+		stopReaper:   make(chan struct{}),
+		reaperDone:   make(chan struct{}),
+		sessions:     make(map[string]*AcpProjectSession),
+		tenants:      make(map[string]*AcpProjectSession),
+		cleaningSids: make(map[string]bool),
 	}
 	activeGatewayPool.Store(gs)
 	if stateSt, ok := gs.stateStore(); ok {
@@ -388,10 +395,14 @@ func (gs *GatewayServer) Close() {
 			s.AbortDetachedTurn("server_close")
 		}
 	}
+	gs.cleanupMu.Lock()
+	gs.cleanupClosed = true
+	gs.cleanupMu.Unlock()
 	if gs.stopReaper != nil {
 		gs.closeOnce.Do(func() { close(gs.stopReaper) })
 		<-gs.reaperDone
 	}
+	gs.cleanupWg.Wait()
 	gs.store().Flush()
 }
 
@@ -1502,13 +1513,12 @@ func (gs *GatewayServer) reapIdleWorkers() {
 	syncWaitingIdleEngineSignal()
 	EvictStaleDashboardCache(now)
 
-	if ConvKeepDays > 0 || AcpLogKeepDays > 0 || AcpLogMaxMB > 0 {
+	if ConvKeepDays > 0 || ConvMaxMB > 0 || AcpLogKeepDays > 0 || AcpLogMaxMB > 0 {
 		prev := gs.lastConvCleanupUnix.Load()
-		if now.Unix()-prev >= 600 && gs.lastConvCleanupUnix.CompareAndSwap(prev, now.Unix()) {
-			if ConvKeepDays > 0 {
-				gs.CleanupExpiredConversations(now)
+		if now.Unix()-prev >= 600 && !gs.cleanupRunning.Load() && gs.lastConvCleanupUnix.CompareAndSwap(prev, now.Unix()) {
+			if !gs.triggerAsyncDiskCleanup(now) {
+				gs.lastConvCleanupUnix.Store(prev)
 			}
-			gs.CleanupExpiredAcpLogs(now)
 		}
 	}
 
@@ -1539,7 +1549,60 @@ func (gs *GatewayServer) reapIdleWorkers() {
 	}
 }
 
-var strictAcpTimestampLogRe = regexp.MustCompile(`^acp-(worker|front)-\d{8}_\d{6}-\d+\.log$`)
+var (
+	strictAcpTimestampLogRe = regexp.MustCompile(`^acp-(worker|front|server)-\d{8}_\d{6}-\d+\.log$`)
+	strictCliTimestampLogRe = regexp.MustCompile(`^cli-\d{8}_\d{6}(?:-\d+)?\.log$`)
+)
+
+func (gs *GatewayServer) isCleanupCanceled() bool {
+	if gs == nil || gs.IsShuttingDown() {
+		return true
+	}
+	if gs.stopReaper != nil {
+		select {
+		case <-gs.stopReaper:
+			return true
+		default:
+		}
+	}
+	gs.cleanupMu.Lock()
+	closed := gs.cleanupClosed
+	gs.cleanupMu.Unlock()
+	return closed
+}
+
+func (gs *GatewayServer) triggerAsyncDiskCleanup(now time.Time) bool {
+	if gs == nil || gs.IsShuttingDown() {
+		return false
+	}
+	if !gs.cleanupRunning.CompareAndSwap(false, true) {
+		return false
+	}
+	gs.cleanupMu.Lock()
+	if gs.cleanupClosed || gs.IsShuttingDown() {
+		gs.cleanupMu.Unlock()
+		gs.cleanupRunning.Store(false)
+		return false
+	}
+	gs.cleanupWg.Add(1)
+	gs.cleanupMu.Unlock()
+
+	go func(ts time.Time) {
+		defer gs.cleanupWg.Done()
+		defer gs.cleanupRunning.Store(false)
+		if gs.isCleanupCanceled() {
+			return
+		}
+		if ConvKeepDays > 0 || ConvMaxMB > 0 {
+			gs.CleanupExpiredConversations(ts)
+		}
+		if gs.isCleanupCanceled() {
+			return
+		}
+		gs.CleanupExpiredAcpLogs(ts)
+	}(now)
+	return true
+}
 
 func effectiveEngineIdleGrace() time.Duration {
 	if EngineIdleGrace != engineIdleGraceBoot {
@@ -1564,27 +1627,67 @@ func effectiveEngineIdleGrace() time.Duration {
 	return time.Duration(cfg.EngineIdleGraceSec) * time.Second
 }
 
-func isolatedPureApiSubdir(sub string) string {
+// isDedicatedSandboxAppRoot reports whether appRoot is an isolated, non-symlinked container/worker
+// sandbox directory (never a symlinked local developer host directory or Desktop App directory).
+func isDedicatedSandboxAppRoot(appRoot string) bool {
+	if appRoot == "" || isWindowsCDrivePath(appRoot) {
+		return false
+	}
+	if strings.TrimSpace(gwcfg.Current().AppDataLink) != "" {
+		return false
+	}
+	info, err := os.Lstat(appRoot)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false
+	}
+	resolvedRoot := appRoot
+	if eval, errEval := filepath.EvalSymlinks(appRoot); errEval == nil && eval != "" {
+		resolvedRoot = eval
+	}
+	if isWindowsCDrivePath(resolvedRoot) || strings.EqualFold(filepath.Base(resolvedRoot), "antigravity") {
+		return false
+	}
+	if appDir := rawConfiguredOrDiscoveredAppConvDir(); appDir != "" {
+		appParent := filepath.Dir(appDir)
+		if sameDirOrPath(appRoot, appDir) || sameDirOrPath(resolvedRoot, appDir) ||
+			sameDirOrPath(appRoot, appParent) || sameDirOrPath(resolvedRoot, appParent) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPureApiHomeIsolatedFromAppConv() bool {
 	if PureApiHome == "" || isWindowsCDrivePath(PureApiHome) {
-		return ""
+		return false
 	}
 	appRoot := filepath.Join(PureApiHome, "antigravity-cli")
 	if isWindowsCDrivePath(appRoot) {
-		return ""
+		return false
 	}
 	resolvedRoot := appRoot
 	if eval, err := filepath.EvalSymlinks(appRoot); err == nil && eval != "" {
 		resolvedRoot = eval
 	}
 	if isWindowsCDrivePath(resolvedRoot) || strings.EqualFold(filepath.Base(resolvedRoot), "antigravity") {
-		return ""
+		return false
 	}
 	if appDir := rawConfiguredOrDiscoveredAppConvDir(); appDir != "" {
 		appParent := filepath.Dir(appDir)
-		if sameDirOrPath(appRoot, appParent) || sameDirOrPath(resolvedRoot, appParent) {
-			return ""
+		if sameDirOrPath(appRoot, appDir) || sameDirOrPath(resolvedRoot, appDir) ||
+			sameDirOrPath(appRoot, appParent) || sameDirOrPath(resolvedRoot, appParent) ||
+			sameDirOrPath(PureApiHome, appDir) || sameDirOrPath(PureApiHome, appParent) {
+			return false
 		}
 	}
+	return true
+}
+
+func isolatedPureApiSubdir(sub string) string {
+	if !isPureApiHomeIsolatedFromAppConv() {
+		return ""
+	}
+	appRoot := filepath.Join(PureApiHome, "antigravity-cli")
 	target := filepath.Join(appRoot, sub)
 	if isWindowsCDrivePath(target) {
 		return ""
@@ -1595,10 +1698,44 @@ func isolatedPureApiSubdir(sub string) string {
 	return target
 }
 
-// CleanupExpiredAcpLogs removes expired or over-budget timestamped acp-worker-*.log and acp-front-*.log files
-// under <PureApiHome>/antigravity-cli/log/ when AGY_ACP_LOG_KEEP_DAYS (or AGY_CONV_KEEP_DAYS) > 0
-// or AGY_ACP_LOG_MAX_MB > 0. Enforces a hard >= 24h floor (never deleting active/5h/24h logs),
-// strict filename regex, non-symlink check, and PureApiHome isolation.
+func isolatedAuxAppSubdir(parentVerifyDir, auxRoot, sub string) string {
+	if !isPureApiHomeIsolatedFromAppConv() {
+		return ""
+	}
+	if parentVerifyDir != "" {
+		if isWindowsCDrivePath(parentVerifyDir) {
+			return ""
+		}
+		if pInfo, errP := os.Lstat(parentVerifyDir); errP != nil || pInfo.Mode()&os.ModeSymlink != 0 || !pInfo.IsDir() {
+			return ""
+		}
+	}
+	if auxRoot == "" || isWindowsCDrivePath(auxRoot) {
+		return ""
+	}
+	if rInfo, errR := os.Lstat(auxRoot); errR != nil || rInfo.Mode()&os.ModeSymlink != 0 || !rInfo.IsDir() {
+		return ""
+	}
+	if appDir := rawConfiguredOrDiscoveredAppConvDir(); appDir != "" {
+		appParent := filepath.Dir(appDir)
+		if sameDirOrPath(auxRoot, appDir) || sameDirOrPath(auxRoot, appParent) {
+			return ""
+		}
+	}
+	target := filepath.Join(auxRoot, sub)
+	if isWindowsCDrivePath(target) {
+		return ""
+	}
+	if tInfo, errT := os.Lstat(target); errT != nil || tInfo.Mode()&os.ModeSymlink != 0 || !tInfo.IsDir() {
+		return ""
+	}
+	return target
+}
+
+// CleanupExpiredAcpLogs removes expired or over-budget timestamped acp-(worker|front|server)-*.log
+// (and cli-*.log in dedicated sandboxes and isolated auxiliary homes) under PureApiHome when
+// AGY_ACP_LOG_KEEP_DAYS (or AGY_CONV_KEEP_DAYS) > 0 or AGY_ACP_LOG_MAX_MB > 0.
+// Enforces a hard >= 24h floor, active cli.log symlink protection, non-symlink check, and PureApiHome isolation.
 func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 	keepDays := AcpLogKeepDays
 	if keepDays <= 0 {
@@ -1608,14 +1745,47 @@ func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 	if keepDays <= 0 && maxMB <= 0 {
 		return 0
 	}
-	logDir := isolatedPureApiSubdir("log")
-	if logDir == "" {
+	if !isPureApiHomeIsolatedFromAppConv() {
 		return 0
 	}
-	entries, err := os.ReadDir(logDir)
-	if err != nil {
+
+	type logScanTarget struct {
+		dirRoot  string
+		logDir   string
+		allowCli bool
+	}
+	var targets []logScanTarget
+	appRoot := filepath.Join(PureApiHome, "antigravity-cli")
+	if mainLogDir := isolatedPureApiSubdir("log"); mainLogDir != "" {
+		targets = append(targets, logScanTarget{
+			dirRoot:  appRoot,
+			logDir:   mainLogDir,
+			allowCli: isDedicatedSandboxAppRoot(appRoot),
+		})
+	}
+	for _, auxName := range []string{UsageAppDataDirName, ImageGenAppDataDirName} {
+		auxRoot := filepath.Join(PureApiHome, auxName)
+		if auxLogDir := isolatedAuxAppSubdir("", auxRoot, "log"); auxLogDir != "" {
+			targets = append(targets, logScanTarget{
+				dirRoot:  auxRoot,
+				logDir:   auxLogDir,
+				allowCli: true,
+			})
+		}
+	}
+	mediaHome := filepath.Join(PureApiHome, MediaRelayHomeSubdir)
+	mediaRoot := filepath.Join(mediaHome, MediaRelayAppDataDirName)
+	if mediaLogDir := isolatedAuxAppSubdir(mediaHome, mediaRoot, "log"); mediaLogDir != "" {
+		targets = append(targets, logScanTarget{
+			dirRoot:  mediaRoot,
+			logDir:   mediaLogDir,
+			allowCli: true,
+		})
+	}
+	if len(targets) == 0 {
 		return 0
 	}
+
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -1630,34 +1800,67 @@ func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 	}
 
 	type logFileEntry struct {
-		path    string
-		size    int64
-		modTime time.Time
+		path      string
+		size      int64
+		modTime   time.Time
+		protected bool
 	}
 	var remaining []logFileEntry
 	var totalBytes int64
 	cleanedByAge := 0
 	cleanedBySize := 0
 
-	for _, e := range entries {
-		name := e.Name()
-		if !strictAcpTimestampLogRe.MatchString(name) {
+	for _, tgt := range targets {
+		entries, err := os.ReadDir(tgt.logDir)
+		if err != nil {
 			continue
 		}
-		fp := filepath.Join(logDir, name)
-		info, errL := os.Lstat(fp)
-		if errL != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			continue
-		}
-		mt := info.ModTime()
-		if keepDays > 0 && mt.Before(ageCutoff) && mt.Before(protectCutoff) {
-			if remErr := os.Remove(fp); remErr == nil {
-				cleanedByAge++
-				continue
+		protectedPaths := make(map[string]bool)
+		protectedNames := make(map[string]bool)
+		if tgt.allowCli {
+			for _, linkPath := range []string{
+				filepath.Join(tgt.dirRoot, "cli.log"),
+				filepath.Join(tgt.logDir, "cli.log"),
+			} {
+				if dest, errL := os.Readlink(linkPath); errL == nil && dest != "" {
+					protectedNames[filepath.Base(dest)] = true
+					resolved := dest
+					if !filepath.IsAbs(resolved) {
+						resolved = filepath.Join(filepath.Dir(linkPath), resolved)
+					}
+					protectedPaths[filepath.Clean(resolved)] = true
+				}
 			}
 		}
-		remaining = append(remaining, logFileEntry{path: fp, size: info.Size(), modTime: mt})
-		totalBytes += info.Size()
+
+		for _, e := range entries {
+			name := e.Name()
+			isAcp := strictAcpTimestampLogRe.MatchString(name)
+			isCli := !isAcp && tgt.allowCli && strictCliTimestampLogRe.MatchString(name)
+			if !isAcp && !isCli {
+				continue
+			}
+			fp := filepath.Join(tgt.logDir, name)
+			info, errL := os.Lstat(fp)
+			if errL != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				continue
+			}
+			mt := info.ModTime()
+			protected := isCli && (protectedPaths[filepath.Clean(fp)] || protectedNames[name])
+			if keepDays > 0 && !protected && mt.Before(ageCutoff) && mt.Before(protectCutoff) {
+				if remErr := os.Remove(fp); remErr == nil {
+					cleanedByAge++
+					continue
+				}
+			}
+			remaining = append(remaining, logFileEntry{
+				path:      fp,
+				size:      info.Size(),
+				modTime:   mt,
+				protected: protected,
+			})
+			totalBytes += info.Size()
+		}
 	}
 
 	if maxMB > 0 {
@@ -1673,8 +1876,8 @@ func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 				if totalBytes <= maxBytes {
 					break
 				}
-				// Hard 24h floor: never delete active/5h/24h logs regardless of size budget.
-				if !lf.modTime.Before(protectCutoff) {
+				// Hard 24h floor and active cli.log symlink target protection.
+				if lf.protected || !lf.modTime.Before(protectCutoff) {
 					continue
 				}
 				if remErr := os.Remove(lf.path); remErr == nil {
@@ -1698,25 +1901,94 @@ func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 	return cleaned
 }
 
-// CleanupExpiredConversations removes expired gateway conversation files from ConversationsDir
-// only when all four safety gates pass (ConvKeepDays>0 & strict UUID, known gateway SID,
-// zero active/hibernated references in memory, mtime older than cutoff & usage_steps synced).
+func extractUUIDArtifactStem(name string) (string, bool) {
+	if len(name) < 36 {
+		return "", false
+	}
+	stem := name[:36]
+	if !strictLowerUUIDRe.MatchString(stem) {
+		return "", false
+	}
+	if len(name) == 36 || name[36] == '.' || name[36] == '-' || name[36] == '_' {
+		return stem, true
+	}
+	return "", false
+}
+
+func statTreeNoFollow(target string, maxDepth int, countBytes bool) (bytes int64, latestMtime time.Time, ok bool) {
+	if target == "" || isWindowsCDrivePath(target) || maxDepth < 0 {
+		return 0, time.Time{}, false
+	}
+	fi, err := os.Lstat(target)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return 0, time.Time{}, false
+	}
+	latestMtime = fi.ModTime()
+	if fi.Mode().IsRegular() {
+		return fi.Size(), latestMtime, true
+	}
+	if !fi.IsDir() {
+		return 0, time.Time{}, false
+	}
+	if maxDepth > 0 {
+		if entries, errR := os.ReadDir(target); errR == nil {
+			for _, ent := range entries {
+				child := filepath.Join(target, ent.Name())
+				cb, cm, cok := statTreeNoFollow(child, maxDepth-1, countBytes)
+				if !cok {
+					continue
+				}
+				if countBytes {
+					bytes += cb
+				}
+				if cm.After(latestMtime) {
+					latestMtime = cm
+				}
+			}
+		}
+	}
+	return bytes, latestMtime, true
+}
+
+// CleanupExpiredConversations evicts gateway conversation bundles across conversations, brain,
+// annotations, and implicit using two-phase eviction:
+//   - Phase 1 (age): bundles older than ConvKeepDays*24h (when ConvKeepDays > 0).
+//   - Phase 2 (size): when ConvMaxMB > 0 and remaining conversations+brain+annotations bytes exceed
+//     ConvMaxMB*1MiB, oldest-mtime-first eviction down to the 90% low-watermark with a hard 2h floor.
+//
 // AppConversationsDir() is strictly read-only and is NEVER touched by cleanup.
 func (gs *GatewayServer) CleanupExpiredConversations(now time.Time) int {
 	convDir := ConversationsDir()
 	st := gs.store()
-	if gs == nil || ConvKeepDays <= 0 || convDir == "" || !st.IsReady() {
+	keepDays := ConvKeepDays
+	maxMB := ConvMaxMB
+	if gs == nil || (keepDays <= 0 && maxMB <= 0) || convDir == "" || isWindowsCDrivePath(convDir) || !st.IsReady() {
 		return 0
 	}
 	if appDir := rawConfiguredOrDiscoveredAppConvDir(); appDir != "" && sameDirOrPath(convDir, appDir) {
 		return 0
 	}
-	entries, err := os.ReadDir(convDir)
-	if err != nil {
+
+	brainDir := ""
+	annotationsDir := ""
+	implicitDir := ""
+	dedicatedSandbox := false
+	if PureApiHome != "" && sameDirOrPath(convDir, filepath.Join(PureApiHome, "antigravity-cli", "conversations")) {
+		appRoot := filepath.Join(PureApiHome, "antigravity-cli")
+		brainDir = isolatedPureApiSubdir("brain")
+		annotationsDir = isolatedPureApiSubdir("annotations")
+		implicitDir = isolatedPureApiSubdir("implicit")
+		dedicatedSandbox = isDedicatedSandboxAppRoot(appRoot)
+	}
+
+	convEntries, errConv := os.ReadDir(convDir)
+	if errConv != nil && (!os.IsNotExist(errConv) || (brainDir == "" && annotationsDir == "")) {
 		return 0
 	}
+
 	candidates := make(map[string]bool)
-	for _, e := range entries {
+	var nonCandidateConvBytes int64
+	for _, e := range convEntries {
 		if e.IsDir() {
 			continue
 		}
@@ -1731,21 +2003,61 @@ func (gs *GatewayServer) CleanupExpiredConversations(now time.Time) int {
 			stem = strings.TrimSuffix(name, ".db-wal")
 		case strings.HasSuffix(name, ".db-shm"):
 			stem = strings.TrimSuffix(name, ".db-shm")
-		default:
-			continue
 		}
 		// Gate 1: strict lowercase UUID stem only.
-		if strictLowerUUIDRe.MatchString(stem) {
+		if stem != "" && strictLowerUUIDRe.MatchString(stem) {
 			candidates[stem] = true
+		} else if maxMB > 0 {
+			if info, errI := os.Lstat(filepath.Join(convDir, name)); errI == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+				nonCandidateConvBytes += info.Size()
+			}
 		}
 	}
+
+	if brainDir != "" {
+		if bEntries, errB := os.ReadDir(brainDir); errB == nil {
+			for _, e := range bEntries {
+				name := e.Name()
+				if strictLowerUUIDRe.MatchString(name) {
+					candidates[name] = true
+				}
+			}
+		}
+	}
+
+	annotationsBySid := make(map[string][]string)
+	if annotationsDir != "" {
+		if aEntries, errA := os.ReadDir(annotationsDir); errA == nil {
+			for _, e := range aEntries {
+				name := e.Name()
+				if stem, ok := extractUUIDArtifactStem(name); ok {
+					candidates[stem] = true
+					annotationsBySid[stem] = append(annotationsBySid[stem], filepath.Join(annotationsDir, name))
+				}
+			}
+		}
+	}
+
+	implicitBySid := make(map[string][]string)
+	if implicitDir != "" {
+		if iEntries, errI := os.ReadDir(implicitDir); errI == nil {
+			for _, e := range iEntries {
+				name := e.Name()
+				if stem, ok := extractUUIDArtifactStem(name); ok {
+					implicitBySid[stem] = append(implicitBySid[stem], filepath.Join(implicitDir, name))
+				}
+			}
+		}
+	}
+
 	if len(candidates) == 0 {
 		return 0
 	}
 
-	// Gate 2: only clean session IDs recorded as owned by the gateway.
+	// Gate 2: only clean session IDs recorded as owned by the gateway, except in a verified
+	// dedicated sandbox where unrecorded orphan UUIDs older than >= 24h may also be reclaimed.
 	gwSids := getKnownGatewaySids()
-	if len(gwSids) == 0 {
+	if len(gwSids) == 0 && !dedicatedSandbox {
 		return 0
 	}
 
@@ -1770,63 +2082,194 @@ func (gs *GatewayServer) CleanupExpiredConversations(now time.Time) int {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	cutoff := now.Add(-time.Duration(ConvKeepDays) * 24 * time.Hour)
-	brainDir := ""
-	if sameDirOrPath(convDir, filepath.Join(PureApiHome, "antigravity-cli", "conversations")) {
-		brainDir = isolatedPureApiSubdir("brain")
-	}
-	cleaned := 0
-	cleanedBrains := 0
+	const minProtectAge = 2 * time.Hour
+	protect2hCutoff := now.Add(-minProtectAge)
+	protect24hCutoff := now.Add(-24 * time.Hour)
 
-	for sid := range candidates {
-		if !gwSids[sid] || activeSids[sid] {
-			continue
+	lstatRegular := func(p string) (os.FileInfo, bool, bool) {
+		info, errL := os.Lstat(p)
+		if errL != nil {
+			if os.IsNotExist(errL) {
+				return nil, false, true
+			}
+			return nil, false, false
 		}
+		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+			return nil, true, false
+		}
+		return info, true, true
+	}
+
+	syncedUsage := false
+	syncUsageOnce := func() {
+		if syncedUsage {
+			return
+		}
+		syncedUsage = true
+		if stateSt, ok := gs.stateStore(); ok {
+			stateSt.SyncUsageStepsFromDirWithRODB(convDir, gwSids, gs.LookupReadOnlySessionDB)
+		} else {
+			st.SyncUsageStepsFromDir(convDir, gwSids)
+		}
+	}
+
+	isUnreadableCorruptDB := func(path string) bool {
+		img, errImg := openSQLiteImage(path)
+		if img != nil {
+			_ = img.Close()
+		}
+		if _, okSQL := ReadModelStepsSQL(path, "HOST", gwSids, -1, now.Unix()); okSQL {
+			return false
+		}
+		if errImg != nil {
+			return true
+		}
+		_, okPure := ReadModelStepsFromSQLiteAfter(path, "HOST", gwSids, -1)
+		return !okPure
+	}
+
+	type bundleMeta struct {
+		hasPB         bool
+		hasDB         bool
+		hasWAL        bool
+		hasSHM        bool
+		hasBrain      bool
+		hasAnnotation bool
+		pbInfo        os.FileInfo
+		dbInfo        os.FileInfo
+		walInfo       os.FileInfo
+		mtime         time.Time
+		bytes         int64
+		valid         bool
+	}
+
+	inspectBundle := func(sid string, countBytes bool) bundleMeta {
 		pbPath := filepath.Join(convDir, sid+".pb")
 		dbPath := filepath.Join(convDir, sid+".db")
 		walPath := filepath.Join(convDir, sid+".db-wal")
 		shmPath := filepath.Join(convDir, sid+".db-shm")
 
-		lstatRegular := func(p string) (os.FileInfo, bool, bool) {
-			info, errL := os.Lstat(p)
-			if errL != nil {
-				if os.IsNotExist(errL) {
-					return nil, false, true
-				}
-				return nil, false, false
-			}
-			if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
-				return nil, true, false
-			}
-			return info, true, true
-		}
-
 		pbInfo, hasPB, okPB := lstatRegular(pbPath)
 		dbInfo, hasDB, okDB := lstatRegular(dbPath)
 		walInfo, hasWAL, okWAL := lstatRegular(walPath)
-		_, hasSHM, okSHM := lstatRegular(shmPath)
-		if !okPB || !okDB || !okWAL || !okSHM || (!hasPB && !hasDB) {
-			continue
+		shmInfo, hasSHM, okSHM := lstatRegular(shmPath)
+		if !okPB || !okDB || !okWAL || !okSHM {
+			return bundleMeta{}
 		}
-		// Gate 4a: all existing primary/WAL files must be strictly older than cutoff.
-		if (hasPB && !pbInfo.ModTime().Before(cutoff)) ||
-			(hasDB && !dbInfo.ModTime().Before(cutoff)) ||
-			(hasWAL && !walInfo.ModTime().Before(cutoff)) {
-			continue
-		}
-		// Gate 4b: if a non-empty analytics DB exists, ensure ingest_cursor is caught up first.
-		if hasDB && dbInfo.Size() >= 100 {
-			var walSize, walMtime int64
-			if hasWAL {
-				walSize = walInfo.Size()
-				walMtime = walInfo.ModTime().UnixNano()
+
+		var total int64
+		if countBytes {
+			if hasPB {
+				total += pbInfo.Size()
 			}
-			if !st.IsCursorUpToDate(sid, dbInfo.Size(), dbInfo.ModTime().UnixNano(), walSize, walMtime) {
-				st.SyncUsageStepsFromDir(convDir, gwSids)
+			if hasDB {
+				total += dbInfo.Size()
+			}
+			if hasWAL {
+				total += walInfo.Size()
+			}
+			if hasSHM {
+				total += shmInfo.Size()
+			}
+		}
+
+		hasBrain := false
+		var brainMtime time.Time
+		if brainDir != "" {
+			brainPath := filepath.Join(brainDir, sid)
+			needTreeScan := countBytes || (!hasPB && !hasDB)
+			if needTreeScan {
+				bBytes, bMt, bOk := statTreeNoFollow(brainPath, 12, countBytes)
+				if bOk {
+					if bInfo, errB := os.Lstat(brainPath); errB == nil && bInfo.Mode()&os.ModeSymlink == 0 && bInfo.IsDir() {
+						hasBrain = true
+						brainMtime = bMt
+						total += bBytes
+					}
+				}
+			} else if bInfo, errB := os.Lstat(brainPath); errB == nil && bInfo.Mode()&os.ModeSymlink == 0 && bInfo.IsDir() {
+				hasBrain = true
+				brainMtime = bInfo.ModTime()
+			}
+		}
+
+		hasAnnotation := false
+		var annMtime time.Time
+		for _, ap := range annotationsBySid[sid] {
+			aBytes, aMt, aOk := statTreeNoFollow(ap, 4, countBytes)
+			if !aOk {
+				continue
+			}
+			hasAnnotation = true
+			total += aBytes
+			if aMt.After(annMtime) {
+				annMtime = aMt
+			}
+		}
+
+		if !hasPB && !hasDB && !hasBrain && !hasAnnotation {
+			return bundleMeta{}
+		}
+
+		var latest time.Time
+		if hasPB || hasDB {
+			if hasPB && pbInfo.ModTime().After(latest) {
+				latest = pbInfo.ModTime()
+			}
+			if hasDB && dbInfo.ModTime().After(latest) {
+				latest = dbInfo.ModTime()
+			}
+			if hasWAL && walInfo.ModTime().After(latest) {
+				latest = walInfo.ModTime()
+			}
+		} else {
+			if hasBrain && brainMtime.After(latest) {
+				latest = brainMtime
+			}
+			if hasAnnotation && annMtime.After(latest) {
+				latest = annMtime
+			}
+		}
+
+		return bundleMeta{
+			hasPB:         hasPB,
+			hasDB:         hasDB,
+			hasWAL:        hasWAL,
+			hasSHM:        hasSHM,
+			hasBrain:      hasBrain,
+			hasAnnotation: hasAnnotation,
+			pbInfo:        pbInfo,
+			dbInfo:        dbInfo,
+			walInfo:       walInfo,
+			mtime:         latest,
+			bytes:         total,
+			valid:         true,
+		}
+	}
+
+	cleanedBrains := 0
+
+	evictBundle := func(sid string, bm bundleMeta, cutoff time.Time) bool {
+		low := strings.ToLower(sid)
+		pbPath := filepath.Join(convDir, sid+".pb")
+		dbPath := filepath.Join(convDir, sid+".db")
+		walPath := filepath.Join(convDir, sid+".db-wal")
+		shmPath := filepath.Join(convDir, sid+".db-shm")
+
+		// Gate 4b: if a non-empty analytics DB exists, ensure ingest_cursor is caught up first
+		// (syncing usage steps at most ONCE per cleanup pass, and unwedging corrupt >24h DBs).
+		if bm.hasDB && bm.dbInfo.Size() >= 100 {
+			var walSize, walMtime int64
+			if bm.hasWAL {
+				walSize = bm.walInfo.Size()
+				walMtime = bm.walInfo.ModTime().UnixNano()
+			}
+			if !st.IsCursorUpToDate(sid, bm.dbInfo.Size(), bm.dbInfo.ModTime().UnixNano(), walSize, walMtime) {
+				syncUsageOnce()
 				dbInfo2, hasDB2, okDB2 := lstatRegular(dbPath)
 				walInfo2, hasWAL2, okWAL2 := lstatRegular(walPath)
 				if !okDB2 || !okWAL2 || !hasDB2 {
-					continue
+					return false
 				}
 				var wSz2, wMt2 int64
 				if hasWAL2 {
@@ -1834,21 +2277,33 @@ func (gs *GatewayServer) CleanupExpiredConversations(now time.Time) int {
 					wMt2 = walInfo2.ModTime().UnixNano()
 				}
 				if !st.IsCursorUpToDate(sid, dbInfo2.Size(), dbInfo2.ModTime().UnixNano(), wSz2, wMt2) {
-					continue
+					if !dbInfo2.ModTime().Before(protect24hCutoff) || (hasWAL2 && !walInfo2.ModTime().Before(protect24hCutoff)) {
+						return false
+					}
+					if !isUnreadableCorruptDB(dbPath) {
+						return false
+					}
+					LogEvent("CONV_CLEANUP_CORRUPT_DB", "Unwedging unreadable expired conversation SQLite DB (>24h)", map[string]any{
+						"sid":   sid,
+						"bytes": dbInfo2.Size(),
+					})
 				}
 			}
 		}
 
-		// Re-verify active session membership & pbPath mtime right before deletion to close the
-		// TOCTOU window where an evicted session (<7d) is lazily restored from SQLite during cleanup.
+		// Close the restore-vs-delete TOCTOU window under gs.mu.Lock(): re-verify active/hibernated
+		// session references (case-insensitive, including HibernatedParkedCalls), re-Lstat primary/WAL
+		// mtimes, and mark gs.cleaningSids[low] = true BEFORE releasing gs.mu to unlink files.
+		gs.mu.Lock()
 		isNowActive := false
-		gs.mu.RLock()
 		for _, s := range gs.sessions {
 			if s == nil {
 				continue
 			}
 			s.mu.Lock()
-			if s.SessionID == sid || s.HibernatedSessionID == sid {
+			if strings.EqualFold(s.SessionID, low) ||
+				strings.EqualFold(s.HibernatedSessionID, low) ||
+				((len(s.HibernatedParkedCalls) > 0 || len(s.HibernatedParkedCallIDs) > 0) && strings.EqualFold(s.HibernatedSessionID, low)) {
 				isNowActive = true
 			}
 			s.mu.Unlock()
@@ -1856,60 +2311,242 @@ func (gs *GatewayServer) CleanupExpiredConversations(now time.Time) int {
 				break
 			}
 		}
-		gs.mu.RUnlock()
 		if isNowActive {
-			continue
+			gs.mu.Unlock()
+			return false
 		}
-		if hasPB {
-			if reInfo, reHasPB, reOkPB := lstatRegular(pbPath); !reOkPB || (reHasPB && !reInfo.ModTime().Before(cutoff)) {
-				continue
+		rePB, reHasPB, reOkPB := lstatRegular(pbPath)
+		reDB, reHasDB, reOkDB := lstatRegular(dbPath)
+		reWAL, reHasWAL, reOkWAL := lstatRegular(walPath)
+		_, reHasSHM, reOkSHM := lstatRegular(shmPath)
+		if !reOkPB || !reOkDB || !reOkWAL || !reOkSHM {
+			gs.mu.Unlock()
+			return false
+		}
+		if reHasPB || reHasDB {
+			if (reHasPB && !rePB.ModTime().Before(cutoff)) ||
+				(reHasDB && !reDB.ModTime().Before(cutoff)) ||
+				(reHasWAL && !reWAL.ModTime().Before(cutoff)) {
+				gs.mu.Unlock()
+				return false
+			}
+		} else {
+			reBM := inspectBundle(sid, false)
+			if !reBM.valid || !reBM.mtime.Before(cutoff) {
+				gs.mu.Unlock()
+				return false
 			}
 		}
+		if gs.cleaningSids == nil {
+			gs.cleaningSids = make(map[string]bool)
+		}
+		gs.cleaningSids[low] = true
+		gs.mu.Unlock()
 
-		removedAny := false
+		defer func() {
+			gs.mu.Lock()
+			delete(gs.cleaningSids, low)
+			gs.mu.Unlock()
+		}()
+
+		removedConvAny := false
 		removedAllPrimary := true
 		for _, target := range []struct {
 			path      string
 			exists    bool
 			isPrimary bool
 		}{
-			{pbPath, hasPB, true},
-			{dbPath, hasDB, true},
-			{walPath, hasWAL, false},
-			{shmPath, hasSHM, false},
+			{pbPath, reHasPB, true},
+			{dbPath, reHasDB, true},
+			{walPath, reHasWAL, false},
+			{shmPath, reHasSHM, false},
 		} {
 			if !target.exists {
 				continue
 			}
 			if remErr := os.Remove(target.path); remErr == nil || os.IsNotExist(remErr) {
-				removedAny = true
+				removedConvAny = true
 			} else if target.isPrimary {
 				removedAllPrimary = false
 			}
 		}
-		if hasDB {
+		if reHasDB {
 			GlobalDBCache.Delete(dbPath)
 		}
-		if removedAny && removedAllPrimary {
+
+		removedAuxAny := false
+		if removedAllPrimary {
 			if brainDir != "" {
 				brainPath := filepath.Join(brainDir, sid)
 				if !isWindowsCDrivePath(brainPath) {
 					if bInfo, errB := os.Lstat(brainPath); errB == nil && bInfo.Mode()&os.ModeSymlink == 0 && bInfo.IsDir() {
-						if errR := os.RemoveAll(brainPath); errR == nil {
+						removeTreeNoFollow(brainPath, 12)
+						if _, errAfter := os.Lstat(brainPath); os.IsNotExist(errAfter) {
 							cleanedBrains++
+							removedAuxAny = true
 						}
 					}
 				}
 			}
-			st.ClearCleanedConversationSid(sid)
-			cleaned++
+			unlinkExtra := func(paths []string) {
+				for _, p := range paths {
+					if isWindowsCDrivePath(p) {
+						continue
+					}
+					fi, errL := os.Lstat(p)
+					if errL != nil || fi.Mode()&os.ModeSymlink != 0 {
+						continue
+					}
+					if fi.IsDir() {
+						removeTreeNoFollow(p, 4)
+						if _, errAfter := os.Lstat(p); os.IsNotExist(errAfter) {
+							removedAuxAny = true
+						}
+					} else if fi.Mode().IsRegular() {
+						if errR := os.Remove(p); errR == nil || os.IsNotExist(errR) {
+							removedAuxAny = true
+						}
+					}
+				}
+			}
+			unlinkExtra(annotationsBySid[sid])
+			unlinkExtra(implicitBySid[sid])
+		}
+
+		succeeded := false
+		if reHasPB || reHasDB {
+			succeeded = removedConvAny && removedAllPrimary
+		} else {
+			succeeded = removedAuxAny
+		}
+		if succeeded {
+			if gwSids[low] {
+				st.ClearCleanedConversationSid(sid)
+			} else if stateSt, ok := gs.stateStore(); ok {
+				stateSt.clearIngestCursorOnly(sid)
+			}
+		}
+		return succeeded
+	}
+
+	candList := make([]string, 0, len(candidates))
+	for sid := range candidates {
+		candList = append(candList, sid)
+	}
+	sort.Strings(candList)
+
+	evicted := make(map[string]bool)
+	cleanedByAge := 0
+	cleanedBySize := 0
+
+	// Phase 1: age-based cleanup (ConvKeepDays > 0).
+	if keepDays > 0 {
+		ageCutoff := now.Add(-time.Duration(keepDays) * 24 * time.Hour)
+		if protect2hCutoff.Before(ageCutoff) {
+			ageCutoff = protect2hCutoff
+		}
+		orphanAgeCutoff := ageCutoff
+		if protect24hCutoff.Before(orphanAgeCutoff) {
+			orphanAgeCutoff = protect24hCutoff
+		}
+		for _, sid := range candList {
+			if gs.cleanupRunning.Load() && gs.isCleanupCanceled() {
+				break
+			}
+			if activeSids[sid] {
+				continue
+			}
+			var sidCutoff time.Time
+			if gwSids[sid] {
+				sidCutoff = ageCutoff
+			} else if dedicatedSandbox {
+				sidCutoff = orphanAgeCutoff
+			} else {
+				continue
+			}
+			bm := inspectBundle(sid, false)
+			if !bm.valid || !bm.mtime.Before(sidCutoff) {
+				continue
+			}
+			if evictBundle(sid, bm, sidCutoff) {
+				evicted[sid] = true
+				cleanedByAge++
+			}
 		}
 	}
+
+	// Phase 2: size-budget eviction (ConvMaxMB > 0) down to 90% low-watermark with hard 2h floor.
+	if maxMB > 0 && !(gs.cleanupRunning.Load() && gs.isCleanupCanceled()) {
+		maxBytes := int64(maxMB) * 1024 * 1024
+		lowWatermarkBytes := (maxBytes * 9) / 10
+
+		type sizeCandidate struct {
+			sid    string
+			bm     bundleMeta
+			cutoff time.Time
+		}
+		var totalBytes = nonCandidateConvBytes
+		var evictable []sizeCandidate
+
+		for _, sid := range candList {
+			if evicted[sid] {
+				continue
+			}
+			bm := inspectBundle(sid, true)
+			if !bm.valid {
+				continue
+			}
+			totalBytes += bm.bytes
+			if activeSids[sid] {
+				continue
+			}
+			var sidFloor time.Time
+			if gwSids[sid] {
+				sidFloor = protect2hCutoff
+			} else if dedicatedSandbox {
+				sidFloor = protect24hCutoff
+			} else {
+				continue
+			}
+			// Hard minProtectAge = 2h floor (24h for unrecorded sandbox orphans): never evict hot sessions.
+			if !bm.mtime.Before(sidFloor) {
+				continue
+			}
+			evictable = append(evictable, sizeCandidate{sid: sid, bm: bm, cutoff: sidFloor})
+		}
+
+		if totalBytes > maxBytes && len(evictable) > 0 {
+			sort.Slice(evictable, func(i, j int) bool {
+				if !evictable[i].bm.mtime.Equal(evictable[j].bm.mtime) {
+					return evictable[i].bm.mtime.Before(evictable[j].bm.mtime)
+				}
+				return evictable[i].sid < evictable[j].sid
+			})
+			for _, sc := range evictable {
+				if totalBytes <= lowWatermarkBytes {
+					break
+				}
+				if gs.cleanupRunning.Load() && gs.isCleanupCanceled() {
+					break
+				}
+				if evictBundle(sc.sid, sc.bm, sc.cutoff) {
+					totalBytes -= sc.bm.bytes
+					evicted[sc.sid] = true
+					cleanedBySize++
+				}
+			}
+		}
+	}
+
+	cleaned := cleanedByAge + cleanedBySize
 	if cleaned > 0 {
-		LogEvent("CONV_CLEANUP", fmt.Sprintf("Cleaned %d expired gateway conversation bundle(s) (> %dd)", cleaned, ConvKeepDays), map[string]any{
+		LogEvent("CONV_CLEANUP", fmt.Sprintf("Cleaned %d gateway conversation bundle(s) (age=%d, size=%d, keepDays=%d, maxMB=%d)", cleaned, cleanedByAge, cleanedBySize, keepDays, maxMB), map[string]any{
 			"cleaned":       cleaned,
+			"cleanedByAge":  cleanedByAge,
+			"cleanedBySize": cleanedBySize,
 			"cleanedBrains": cleanedBrains,
-			"keepDays":      ConvKeepDays,
+			"keepDays":      keepDays,
+			"maxMB":         maxMB,
 		})
 	}
 	return cleaned
@@ -1984,6 +2621,14 @@ func (gs *GatewayServer) attachRestoredSessionLocked(restored *AcpProjectSession
 	}
 	targetSid := strings.ToLower(restored.HibernatedSessionID)
 	if targetSid != "" {
+		if gs.cleaningSids[targetSid] {
+			restored.mu.Lock()
+			restored.HibernatedSessionID = ""
+			restored.clearHibernatedParkedCallsLocked()
+			restored.syncPhaseLocked()
+			restored.mu.Unlock()
+			return nil
+		}
 		for _, s := range gs.sessions {
 			if s == nil {
 				continue

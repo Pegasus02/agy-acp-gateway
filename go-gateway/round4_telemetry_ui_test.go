@@ -159,6 +159,9 @@ func TestDashboardHTMLRound4RolloverCompletenessStyleAndVMBehavior(t *testing.T)
 	if strings.Contains(html, "建议切换 Hydrogen") {
 		t.Fatal("dashboard.html violates Decision U8 strict model pinning")
 	}
+	if strings.Contains(html, "等待 1.5.19+") {
+		t.Fatal("dashboard.html still contains stale '等待 1.5.19+' fallback copy")
+	}
 
 	// 2. Every "rollover_..." code across non-test go-gateway/*.go must appear in MISS and MISS_SHORT
 	goFiles, err := filepath.Glob("*.go")
@@ -339,7 +342,7 @@ const ctx = {
   },
 };
 
-vm.runInNewContext(code, ctx);
+vm.runInNewContext(code + '\n;this.__up = up;', ctx);
 
 (async () => {
   // Seed valid dashboard state
@@ -495,6 +498,70 @@ vm.runInNewContext(code, ctx);
   ctx.render(protoPayload, false);
   const protoLogHTML = getEl('log-body').innerHTML;
   assert(!protoLogHTML.includes('function '), 'Prototype key in MISS / MISS_SHORT leaked function source: ' + protoLogHTML);
+
+  // Verify v2.4 Default Agent 1x mode-aware UX & secondary-worker 1.5.18 badge preservation:
+  assert.strictEqual(ctx.parseAgySemverAtLeast('1.5.16', 1, 5, 17), false);
+  assert.strictEqual(ctx.parseAgySemverAtLeast('1.5.17', 1, 5, 17), true);
+  assert.strictEqual(ctx.parseAgySemverAtLeast('1.5.19', 1, 5, 17), true);
+  assert.strictEqual(ctx.parseAgySemverAtLeast('1.5.20', 1, 5, 17), true);
+
+  // 1) Before loadUpgrade() resolves (up.data = null): 1.5.19 + default has zero blocked banner & renders neutral Default 1x pill
+  ctx.__up.data = null;
+  const def19Payload = JSON.parse(JSON.stringify(samplePayload));
+  def19Payload.gateway.agyVersion = '1.5.19';
+  def19Payload.gateway.agentMode = 'default';
+  def19Payload.gateway.agentModeConfig = 'auto';
+  getEl('pool-ctrl-bar').hidden = true;
+  ctx.render(def19Payload, false);
+  assert(!getEl('sys-banners').innerHTML.includes('data-blocked-agy="1"'), '1.5.19 + default must NOT show blocked banner before loadUpgrade: ' + getEl('sys-banners').innerHTML);
+  const pillsBeforeUp = getEl('quota-mon-pills').innerHTML;
+  assert(pillsBeforeUp.includes('class="pool-badge ver-pill"') && pillsBeforeUp.includes('data-agent-mode="default"') && pillsBeforeUp.includes('agy 1.5.19 · Default 1x'),
+    'Expected neutral agy 1.5.19 · Default 1x pill, got: ' + pillsBeforeUp);
+  assert(!pillsBeforeUp.includes('ver-pill warn'), 'Default 1x pill must not have warn class: ' + pillsBeforeUp);
+
+  // 2) After loadUpgrade() resolves on 1.5.19 + default: still zero banner & #up-dot stays hidden
+  fetchReply = async () => ({
+    ok: true, status: 200,
+    json: async () => ({
+      enabled: true,
+      approvalPending: false,
+      pendingSwitch: false,
+      currentAgyVersion: '1.5.19',
+      agentMode: 'default',
+      agentModeConfig: 'auto',
+      defaultAgent1xSupported: true,
+      blockedVersionsDisabled: false,
+      alwaysBlockedVersions: ['1.5.17', '1.5.18'],
+      currentVersionBlocked: false,
+      blockedVersionWarning: '',
+      lastCheckError: '',
+      status: { updatedAt: '2026-11-29T10:00:00Z', current: { agy: '1.5.19', gateway: 'abcdef123456' }, candidate: null },
+    }),
+  });
+  await ctx.loadUpgrade();
+  assert(!getEl('sys-banners').innerHTML.includes('data-blocked-agy="1"'), '1.5.19 + default must NOT show blocked banner after loadUpgrade: ' + getEl('sys-banners').innerHTML);
+  assert.strictEqual(getEl('up-dot').hidden, true, '#up-dot must remain hidden on 1.5.19 + default without candidate');
+
+  // 3) Secondary worker on 1.5.18 MUST still show blocked badge even when primary is 1.5.19 unblocked!
+  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.18', 'default'), true, 'Secondary worker 1.5.18 must remain blocked when primary 1.5.19 is unblocked');
+  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.19', 'custom'), true, '1.5.19 in custom mode must be marked blocked');
+  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.20', 'custom'), true, '1.5.20 in custom mode must be marked blocked');
+  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.20', 'default'), false, '1.5.20 in default mode must not be blocked');
+  const sec18Badge = ctx.buildAgyVersionBadgeHTML({ agyVersion: '1.5.18', agentMode: 'default', agentModeConfig: 'auto', engineAlive: true }, true, { allVersions: ['1.5.19', '1.5.18'] });
+  assert(sec18Badge.includes('ver-pill warn') && sec18Badge.includes('受限版本'), 'Secondary 1.5.18 badge missing warn/受限版本: ' + sec18Badge);
+
+  // 4) Custom mode on 1.5.19 renders blocked banner; blockedVersionsDisabled=true suppresses all
+  const custom19Payload = JSON.parse(JSON.stringify(samplePayload));
+  custom19Payload.gateway.agyVersion = '1.5.19';
+  custom19Payload.gateway.agentMode = 'custom';
+  custom19Payload.gateway.agentModeConfig = 'custom';
+  ctx.__up.data = null;
+  ctx.render(custom19Payload, false);
+  assert(getEl('sys-banners').innerHTML.includes('data-blocked-agy="1"'), '1.5.19 + custom must render data-blocked-agy="1" banner');
+
+  ctx.__up.data = { blockedVersionsDisabled: true, currentVersionBlocked: false, currentAgyVersion: '1.5.18', agentMode: 'default' };
+  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.18', 'default'), false, 'blockedVersionsDisabled=true must unblock 1.5.18');
+  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.20', 'custom'), false, 'blockedVersionsDisabled=true must unblock 1.5.20 custom');
 })().catch(err => {
   console.error(err);
   process.exit(1);

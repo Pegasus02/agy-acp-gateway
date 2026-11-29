@@ -12,6 +12,7 @@ import tarfile
 import urllib.request
 
 from agy_upgrade import (
+    ALWAYS_BLOCKED_AGY_VERSIONS,
     DEFAULT_BLOCKED_AGY_VERSIONS,
     ROOT,
     STATE,
@@ -20,6 +21,7 @@ from agy_upgrade import (
     build_candidate,
     checked_path,
     ensure_version_not_blocked,
+    normalize_agent_mode_config,
     sha,
     source_digest,
     upgrade_lock,
@@ -254,11 +256,13 @@ def _attempt_digest(release):
 
 
 def snapshot(release):
-    reason = blocked_agy_reason(release.get("tag_name", ""))
+    agent_mode = normalize_agent_mode_config()
+    reason = blocked_agy_reason(release.get("tag_name", ""), agent_mode_config=agent_mode)
     official = {
         "version": release["tag_name"],
         "published_at": release.get("published_at", ""),
         "url": release.get("html_url", ""),
+        "agent_mode": agent_mode,
         "blocked": bool(reason),
     }
     if reason:
@@ -288,12 +292,14 @@ def main():
     args = ap.parse_args()
     with upgrade_lock():
         release = latest_official()
-        blocked_reason = blocked_agy_reason(release["tag_name"])
+        agent_mode = normalize_agent_mode_config()
+        blocked_reason = blocked_agy_reason(release["tag_name"], agent_mode_config=agent_mode)
         override_blocked = bool(args.allow_blocked or allow_blocked_env())
         if args.official_only:
             official_info = {
                 "version": release["tag_name"],
                 "published_at": release.get("published_at", ""),
+                "agent_mode": agent_mode,
                 "blocked": bool(blocked_reason),
             }
             if blocked_reason:
@@ -310,6 +316,7 @@ def main():
                 print(json.dumps({
                     "status": "blocked",
                     "version": release["tag_name"],
+                    "agent_mode": agent_mode,
                     "reason": blocked_reason,
                     "generation_requests": 0,
                 }))
@@ -329,7 +336,7 @@ def main():
                 write_json(attempt, {"status": "failed", "error_type": type(exc).__name__, "automatic_retry": False})
                 raise
         else:
-            out = {"status": "checked", "latest": release["tag_name"], "blocked": bool(blocked_reason), "generation_requests": 0}
+            out = {"status": "checked", "latest": release["tag_name"], "agent_mode": agent_mode, "blocked": bool(blocked_reason), "generation_requests": 0}
             if blocked_reason:
                 out["blocked_reason"] = blocked_reason
             print(json.dumps(out))

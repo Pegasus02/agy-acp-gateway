@@ -7,7 +7,8 @@ root=$(cd "$here/../.." && pwd)
 out=$1
 test ! -e "$out" || { echo "refusing to overwrite $out" >&2; exit 1; }
 mkdir -p "$out/upgrader/scripts" "$out/upgrader/tools" "$out/upgrader/third_party/agy-context-unlock" "$out/systemd"
-cp "$here/agy_prod_upgrader.py" "$here/gateway_release.sh" "$out/upgrader/"
+cp "$here/agy_prod_upgrader.py" "$here/gateway_release.sh" "$here/hot_deploy.sh" "$out/upgrader/"
+chmod 0755 "$out/upgrader/agy_prod_upgrader.py" "$out/upgrader/gateway_release.sh" "$out/upgrader/hot_deploy.sh"
 cp "$root/scripts/agy_acp_smoke.py" "$root/scripts/agy_notice_templates.py" "$root/scripts/agy_notice_templates.json" "$root/scripts/agy_upgrade.py" "$out/upgrader/scripts/"
 cp "$root/tools/agy_extra_patch.py" "$root/tools/agy_media_strict_check.py" "$out/upgrader/tools/"
 cp "$root/third_party/agy-context-unlock/agy-patch.py" "$root/third_party/agy-context-unlock/LICENSE" "$out/upgrader/third_party/agy-context-unlock/"

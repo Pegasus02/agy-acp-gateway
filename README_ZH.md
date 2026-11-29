@@ -53,7 +53,7 @@
 ### 环境要求
 
 - 系统：Linux（`linux_amd64` / `linux_arm64`）、macOS（`darwin_amd64` / `darwin_arm64`）或 Windows WSL2。
-- 已安装官方 `agy`（默认路径 `~/.local/bin/agy`），默认建议维持 `1.5.16` 版本（`1.5.17`–`1.5.19` 对 `--agent` 按 4x 计费；也支持通过 Default Agent 1x 模式手动切换到最新版）。
+- 已安装官方 `agy`（默认路径 `~/.local/bin/agy`），**`1.5.16`**（Custom Agent 1x）与 **`>=1.5.19`**（`AGY_ACP_AGENT_MODE=auto` 自动启用 Default Agent 1x）均按 **1.0x** 额度计费；`1.5.17` 与 `1.5.18` 默认自动拦截。
 - 打 `900K` 上下文补丁需 Python `3.10+`；网关程序可直接从 [Releases](https://github.com/yuhxuiao/agy-acp-gateway/releases) 下载预编译包，或安装 Go `1.26+` 从源码编译。
 
 ### 1. 准备二进制文件
@@ -81,6 +81,14 @@ cp .env.example deploy/.env
 # 编辑 deploy/.env，修改 AGY_API_KEYS（如需代理再填 AGY_UPSTREAM_PROXY）
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
+
+> **安全升级容器**：重新构建前先给线上运行容器的 `.Image` 打回滚标签，再用单条原子命令重启（或后台脱离运行 `deploy/prod-upgrader/hot_deploy.sh`），切勿把 `stop` 与 `up` 拆成两条独立命令执行：
+> ```bash
+> cd deploy
+> IMG="$(docker inspect -f '{{.Image}}' agy-acp-gateway)" && docker image tag "$IMG" "agy-acp-gateway:prev-gw-$(printf '%.12s' "${IMG#sha256:}")"
+> docker compose build agy-acp-gateway
+> docker compose stop -t 20 agy-acp-gateway && docker compose up -d --no-build agy-acp-gateway
+> ```
 
 **方式二：本机直接运行**
 
@@ -363,9 +371,10 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-3.1-flash-image:generateCo
 | `AGY_PREFILL_CANCEL_MIN_ELAPSED_SEC` / `GRACE_SEC` | `30` / `45` | 慢请求运行满 30 秒后若客户端断开，后台继续保留 45 秒供重试复用 |
 | `AGY_MEDIA_RELAY_MAX_BYTES` / `MAX_FILES` | `20971520` / `3` | 音视频/扫描 PDF 单文件字节上限（默认 20 MiB）与单次文件数上限 |
 | `AGY_CONV_KEEP_DAYS` / `AGY_ACP_LOG_MAX_MB` | `4` *(Compose)* / `64` | 会话文件保留天数与单账号日志体积上限（MiB） |
-| `AGY_ACP_AGENT_MODE` | `auto` | ACP Agent 模式：`auto`（`<=1.5.16` 走 `custom`，`>=1.5.17` 自动切 `default` 1x + `PreToolUse` Hook）、`custom` 或 `default` |
+| `AGY_CONV_MAX_MB` | `1536` | 单账号会话磁盘容量上限（MiB），超限自动清理最旧的非活跃会话与孤儿残留文件 |
+| `AGY_ACP_AGENT_MODE` | `auto` | ACP Agent 模式：`auto`（`<=1.5.16` 走 `custom` 1x，`>=1.5.19` 自动切 `default` 1x + `PreToolUse` Hook）、`custom` 或 `default` |
 | `AGY_ACP_SHADOW_BUILTIN_SKILLS` | `0` | 设为 `1` 时在 Default Agent 模式下遮蔽内置 `<skills>` 段落（缩减约 `4.1 KB` 系统提示词） |
-| `AGY_BLOCKED_VERSIONS` | `1.5.17,1.5.18,1.5.19` | 升级脚本自动跳过的官方受限版本列表（设为 `none` 或传 `--allow-blocked` 可手动切到最新版） |
+| `AGY_BLOCKED_VERSIONS` | `1.5.17,1.5.18` | 按模式感知的受限 `agy` 版本（默认拦截 `1.5.17` 与 `1.5.18`；强制 `custom` 模式时拦截 `>=1.5.17`，并保留 `1.5.16` 回滚锚点） |
 
 #### 升级官方 `agy` 与运行测试
 
@@ -433,11 +442,11 @@ Web 后台样式规范见 [`DESIGN.md`](DESIGN.md)。
 
 ## 近期更新
 
+- **`v2.4.1` (2026-11-29)**：按运行模式放行 `>=1.5.19` Default Agent 1x（默认仅拦截 `1.5.17` 与 `1.5.18` 并保留 `1.5.16` 回滚锚点），新增单账号 `AGY_CONV_MAX_MB=1536` 磁盘容量治理与孤儿产物清理、Gemini Schema `enum` 清洗、耐用 `fsync` 原子落盘，以及 `prev-gw-<sha12>` 回滚镜像锁定与 `hot_deploy.sh` 脱离式热更新脚本。
+- **`v2.4.0` (2026-11-29)**：新增 Default Agent 1x 模式（`AGY_ACP_AGENT_MODE=auto`）与 `PreToolUse` 安全钩子，使 `agy >=1.5.19` 恢复 `1.0x` 正常额度消耗；支持升级器 `1.5.16` / 最新版可逆热切换，并将 `ws-media` 改为单进程模式（省约 `121 MiB` 内存）。
+- **`v2.3.27` (2026-11-28)**：`/v1/images/*` 零拷贝流式传输与 `ReadAt` SQLite 按页提取图片，生图限流冷却与对话池隔离，修复流式空闲超时与全局并发准入边界。
 - **`v2.3.26` (2026-11-27)**：打通 `/v1/images/*`、`/v1/chat/completions` 与 `/v1beta` 三种 `gemini-3.1-flash-image` 生图/改图入口（支持 JPEG/PNG，生图内存减半）；新增空闲与突发双层进程上限，等待工具返回时自动休眠省内存；精简后台文案与说明文档。
 - **`v2.3.24` (2026-11-27)**：面板新增 5 小时工具检查档位切换（`80%` / `88%` / `93%`）、临近重置自动放宽、多设备「共享账号」开关，并支持识别 Google AI Ultra `5x` 套餐（PR #10）。
-- **`v2.3.23` (2026-11-27)**：内置文字版 PDF 解析（全模型默认可用），新增可选的 Gemini 扫描 PDF 与音视频支持（`AGY_MEDIA_RELAY=1`）。
-- **`v2.3.21` - `v2.3.22` (2026-11-27)**：新增跨账号空闲进程休眠、`VALIDATION_REQUIRED` 一键验证重检、Token 刷新时的短暂 `401` 自动重试，支持 MCP 工具返回图片。
-- **`v2.3.20` (2026-11-26)**：上线 `/v1/images/*` 接口，对话模型扩充到 11 款，支持 `HEIC`/`HEIF` 图片与客户端 `WebFetch`。
 
 ---
 

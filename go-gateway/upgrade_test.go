@@ -424,13 +424,13 @@ func TestAggregateUpgradeEngineInfoMultiAccountPrimaryDisabled(t *testing.T) {
 }
 
 func TestSyncWaitingIdleEngineSignalWritesOnceAndThrottles(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("AGY_UPGRADE_DIR", dir)
-	resetWaitingIdleSignalForTest()
 	t.Cleanup(func() {
 		resetWaitingIdleSignalForTest()
 		initConfig()
 	})
+	dir := t.TempDir()
+	t.Setenv("AGY_UPGRADE_DIR", dir)
+	resetWaitingIdleSignalForTest()
 	initConfig()
 	GlobalEngine.StopEngine()
 
@@ -472,13 +472,13 @@ func TestSyncWaitingIdleEngineSignalWritesOnceAndThrottles(t *testing.T) {
 }
 
 func TestUpgradeVerifyDeferredBackoffAndPayloadPreservation(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("AGY_UPGRADE_DIR", dir)
-	resetWaitingIdleSignalForTest()
 	t.Cleanup(func() {
 		resetWaitingIdleSignalForTest()
 		initConfig()
 	})
+	dir := t.TempDir()
+	t.Setenv("AGY_UPGRADE_DIR", dir)
+	resetWaitingIdleSignalForTest()
 	initConfig()
 	GlobalEngine.StopEngine()
 
@@ -566,5 +566,99 @@ func TestUpgradeVerifyDeferredBackoffAndPayloadPreservation(t *testing.T) {
 	}
 	if !infoAfter6m.ModTime().After(oldTime.Add(time.Second)) {
 		t.Fatalf("expected verify_deferred to rewrite engine.json after >=5m throttle elapsed")
+	}
+}
+
+func TestUpgradeModeAwareBlockedVersionPolicyAndPayload(t *testing.T) {
+	prevDB := GatewayStateDB
+	t.Cleanup(func() {
+		GlobalEngine.StopEngine()
+		initConfig()
+		InitGlobalStore(prevDB)
+	})
+	dir := t.TempDir()
+	t.Setenv("AGY_UPGRADE_DIR", dir)
+	t.Setenv("AGY_PURE_API_HOME", filepath.Join(dir, "pure"))
+	t.Setenv("AGY_STATE_DB", filepath.Join(dir, "state.db"))
+	t.Setenv("AGY_GW_LOG", filepath.Join(dir, "gateway.log"))
+	GlobalEngine.StopEngine()
+
+	// 1. defaultAlwaysBlockedAgyVersions contains ONLY 1.5.17 and 1.5.18
+	if len(defaultAlwaysBlockedAgyVersions) != 2 {
+		t.Fatalf("expected defaultAlwaysBlockedAgyVersions to have exactly 2 entries, got %+v", defaultAlwaysBlockedAgyVersions)
+	}
+	for _, v := range []string{"1.5.17", "1.5.18"} {
+		r, ok := defaultAlwaysBlockedAgyVersions[v]
+		if !ok || !strings.Contains(r, "agy#1872") || !strings.Contains(r, "agy#1890") {
+			t.Fatalf("expected %s in defaultAlwaysBlockedAgyVersions with agy#1872 & agy#1890, got %q", v, r)
+		}
+	}
+
+	// 2. Mode-aware evaluation without AGY_BLOCKED_VERSIONS override
+	bin19 := writeMockAcpScript(t, dir, "agy-1519", "#!/bin/sh\necho '1.5.19'\n")
+	t.Setenv("AGY_ACP_BIN", bin19)
+	initConfig()
+
+	if r := blockedAgyVersionReasonForMode("1.5.17", AgentModeDefault); r == "" {
+		t.Fatal("1.5.17 must remain blocked even in default mode")
+	}
+	if r := blockedAgyVersionReasonForMode("1.5.18", AgentModeDefault); r == "" {
+		t.Fatal("1.5.18 must remain blocked even in default mode")
+	}
+	if r := blockedAgyVersionReasonForMode("1.5.19", AgentModeDefault); r != "" {
+		t.Fatalf("1.5.19 in default mode must be unblocked, got %q", r)
+	}
+	if r := blockedAgyVersionReasonForMode("1.5.20", AgentModeDefault); r != "" {
+		t.Fatalf("1.5.20 in default mode must be unblocked, got %q", r)
+	}
+	wantCustomReason := "agy#1890 (--agent 4x Gemini quota burn in custom mode; set AGY_ACP_AGENT_MODE=auto or default, or use 1.5.16)"
+	if r := blockedAgyVersionReasonForMode("1.5.19", AgentModeCustom); r != wantCustomReason {
+		t.Fatalf("1.5.19 in custom mode = %q, want %q", r, wantCustomReason)
+	}
+	if r := blockedAgyVersionReasonForMode("1.5.20", AgentModeCustom); r != wantCustomReason {
+		t.Fatalf("1.5.20 in custom mode = %q, want %q", r, wantCustomReason)
+	}
+
+	// BuildUpgradePayload on 1.5.19 + auto (default mode): unblocked + new metadata fields
+	pDefault := BuildUpgradePayload()
+	if pDefault["currentAgyVersion"] != "1.5.19" || pDefault["agentMode"] != AgentModeDefault {
+		t.Fatalf("expected 1.5.19 + default in payload, got %+v", pDefault)
+	}
+	if pDefault["currentVersionBlocked"] != false || pDefault["blockedVersionWarning"] != "" {
+		t.Fatalf("expected 1.5.19 default mode to have currentVersionBlocked=false and empty warning, got %+v", pDefault)
+	}
+	if pDefault["defaultAgent1xSupported"] != true || pDefault["blockedVersionsDisabled"] != false {
+		t.Fatalf("unexpected upgrade metadata flags: %+v", pDefault)
+	}
+	alwaysSlice, _ := pDefault["alwaysBlockedVersions"].([]string)
+	if len(alwaysSlice) != 2 || alwaysSlice[0] != "1.5.17" || alwaysSlice[1] != "1.5.18" {
+		t.Fatalf("unexpected alwaysBlockedVersions: %+v", pDefault["alwaysBlockedVersions"])
+	}
+
+	// BuildUpgradePayload on 1.5.19 + AGY_ACP_AGENT_MODE=custom: blocked!
+	t.Setenv("AGY_ACP_AGENT_MODE", "custom")
+	initConfig()
+	pCustom := BuildUpgradePayload()
+	if pCustom["agentMode"] != AgentModeCustom || pCustom["currentVersionBlocked"] != true || pCustom["blockedVersionWarning"] == "" {
+		t.Fatalf("expected 1.5.19 custom mode to be marked blocked, got %+v", pCustom)
+	}
+
+	// Operator override: AGY_BLOCKED_VERSIONS=none unblocks all and sets blockedVersionsDisabled=true
+	t.Setenv("AGY_BLOCKED_VERSIONS", "none")
+	initConfig()
+	pDisabled := BuildUpgradePayload()
+	if pDisabled["blockedVersionsDisabled"] != true || pDisabled["currentVersionBlocked"] != false || pDisabled["blockedVersionWarning"] != "" {
+		t.Fatalf("expected AGY_BLOCKED_VERSIONS=none to disable blocking, got %+v", pDisabled)
+	}
+
+	// Operator override: explicit list blocks exact version with optional :reason even in default mode
+	t.Setenv("AGY_ACP_AGENT_MODE", "auto")
+	t.Setenv("AGY_BLOCKED_VERSIONS", "1.5.19:operator-hold")
+	initConfig()
+	if got := blockedAgyVersionReason("1.5.19"); got != "operator-hold" {
+		t.Fatalf("expected explicit operator override 'operator-hold', got %q", got)
+	}
+	if got := blockedAgyVersionReason("1.5.18"); got != "" {
+		t.Fatalf("expected unlisted 1.5.18 unblocked under explicit AGY_BLOCKED_VERSIONS list, got %q", got)
 	}
 }

@@ -1,5 +1,7 @@
 services:
   agy-acp-gateway:
+    # WARNING: Never rebuild agy-acp-gateway:local untagged (overwrites rollback anchor) or split
+    # `docker compose stop` and `up` across two separate commands; deploy via upgrader/hot_deploy.sh.
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -16,7 +18,10 @@ services:
       AGY_GLOBAL_BURST_MAX_LIVE_WORKERS: "${AGY_GLOBAL_BURST_MAX_LIVE_WORKERS:-0}"
       AGY_IDLE_WORKER_TTL_SEC: "${AGY_IDLE_WORKER_TTL_SEC:-180}"
       AGY_CONV_KEEP_DAYS: "${AGY_CONV_KEEP_DAYS:-4}"
-      AGY_ACP_LOG_KEEP_DAYS: "${AGY_ACP_LOG_KEEP_DAYS:-7}"
+      AGY_CONV_MAX_MB: "${AGY_CONV_MAX_MB:-1536}"
+      AGY_ACP_LOG_KEEP_DAYS: "${AGY_ACP_LOG_KEEP_DAYS:-3}"
+      AGY_ACP_LOG_MAX_MB: "${AGY_ACP_LOG_MAX_MB:-64}"
+      AGY_APP_CONV_DIR: "${AGY_APP_CONV_DIR:-off}"
     volumes:
       - ./data:/data
     ports:

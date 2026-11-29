@@ -299,12 +299,21 @@ func RegisterGatewaySessionID(sid string) {
 		return
 	}
 	low := strings.ToLower(sid)
+	storeReady := GlobalStore.IsReady()
+	curDBPath := ""
+	if storeReady {
+		curDBPath = GlobalStore.DBPath()
+	}
 	gwSidMu.Lock()
 	if !registeredGwSids[low] {
 		registeredGwSids[low] = true
 		gwSidRegSeq.Add(1)
 	}
+	needEnqueue := storeReady && (curDBPath != knownGwSidsDBPath || !storeGwSids[low])
 	gwSidMu.Unlock()
+	if needEnqueue {
+		GlobalStore.EnqueueKnownGatewaySid(low)
+	}
 }
 
 func snapshotKnownGwSidsLocked(includeStore bool) map[string]bool {

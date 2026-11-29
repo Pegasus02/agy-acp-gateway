@@ -225,6 +225,54 @@ func normalizeDisplayModel(reqModel string, body map[string]any) string {
 	return ResolveRequestedModel(reqModel, body).Model.ID
 }
 
+func sanitizeFunctionEnumValue(item any) (any, bool) {
+	if item == nil {
+		return nil, false
+	}
+	switch ev := item.(type) {
+	case string:
+		if strings.TrimSpace(ev) == "" {
+			return nil, false
+		}
+		return ev, true
+	case json.Number:
+		if strings.TrimSpace(ev.String()) == "" {
+			return nil, false
+		}
+		return ev, true
+	case bool, float64, float32, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return ev, true
+	default:
+		return nil, false
+	}
+}
+
+func sanitizeFunctionEnumSlice(raw any) ([]any, bool) {
+	switch eArr := raw.(type) {
+	case nil:
+		return nil, true
+	case []any:
+		filtered := make([]any, 0, len(eArr))
+		for _, item := range eArr {
+			if kept, ok := sanitizeFunctionEnumValue(item); ok {
+				filtered = append(filtered, kept)
+			}
+		}
+		return filtered, true
+	case []string:
+		filtered := make([]any, 0, len(eArr))
+		for _, s := range eArr {
+			if strings.TrimSpace(s) == "" {
+				continue
+			}
+			filtered = append(filtered, s)
+		}
+		return filtered, true
+	default:
+		return nil, false
+	}
+}
+
 func sanitizeSchemaNode(node any) any {
 	switch v := node.(type) {
 	case []any:
@@ -235,6 +283,7 @@ func sanitizeSchemaNode(node any) any {
 		return out
 	case map[string]any:
 		out := make(map[string]any)
+		hadEmptyEnum := false
 		for k, val := range v {
 			switch k {
 			case "pattern", "prefixItems", "$schema", "additionalProperties", "propertyNames", "unevaluatedProperties", "const", "default", "examples", "title":
@@ -273,6 +322,15 @@ func sanitizeSchemaNode(node any) any {
 					out["type"] = nonNull
 					continue
 				}
+			case "enum":
+				if filtered, handled := sanitizeFunctionEnumSlice(val); handled {
+					if len(filtered) > 0 {
+						out["enum"] = filtered
+					} else {
+						hadEmptyEnum = true
+					}
+					continue
+				}
 			case "required":
 				switch rArr := val.(type) {
 				case []any:
@@ -302,6 +360,9 @@ func sanitizeSchemaNode(node any) any {
 				}
 			}
 			out[k] = sanitizeSchemaNode(val)
+		}
+		if hadEmptyEnum && out["type"] == nil && out["properties"] == nil && out["items"] == nil {
+			out["type"] = "string"
 		}
 		if out["type"] == "array" && out["items"] == nil {
 			out["items"] = map[string]any{"type": "string"}
@@ -2360,7 +2421,20 @@ func sanitizeStructuredOutputSchema(node any) any {
 		out := make(map[string]any, len(v))
 		for k, val := range v {
 			switch k {
-			case "enum", "const", "required":
+			case "enum", "required":
+				switch s := val.(type) {
+				case []any:
+					cp := make([]any, len(s))
+					copy(cp, s)
+					out[k] = cp
+				case []string:
+					cp := make([]string, len(s))
+					copy(cp, s)
+					out[k] = cp
+				default:
+					out[k] = val
+				}
+			case "const":
 				out[k] = val
 			case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas":
 				if subMap, okM := val.(map[string]any); okM {

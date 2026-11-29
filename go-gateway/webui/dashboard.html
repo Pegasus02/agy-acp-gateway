@@ -2317,7 +2317,9 @@ function resolveAccountGatewayInfo(item, rootData = null) {
     : (src.engineAlive !== undefined ? src.engineAlive : (liveGw ? liveGw.engineAlive : undefined));
   const engineAlive = rawAlive === undefined ? null : !!rawAlive;
   const binarySwitchPending = !!(gw.binarySwitchPending || src.binarySwitchPending || (liveGw && liveGw.binarySwitchPending));
-  return { agyVersion, engineAlive, binarySwitchPending };
+  const agentMode = String(gw.agentMode || src.agentMode || (liveGw && liveGw.agentMode) || '').trim().toLowerCase();
+  const agentModeConfig = String(gw.agentModeConfig || src.agentModeConfig || (liveGw && liveGw.agentModeConfig) || '').trim().toLowerCase();
+  return { agyVersion, engineAlive, binarySwitchPending, agentMode, agentModeConfig };
 }
 
 function collectActiveAgyVersions(list, rootData = null) {
@@ -2333,33 +2335,62 @@ function collectActiveAgyVersions(list, rootData = null) {
   return vers;
 }
 
-const DEFAULT_BLOCKED_AGY_VERSIONS = new Set(['1.5.17', '1.5.18', '1.5.19']);
-function isBlockedAgyVersion(ver) {
-  const v = String(ver || '').trim();
+const DEFAULT_BLOCKED_AGY_VERSIONS = new Set(['1.5.17', '1.5.18']);
+function extractCanonicalAgySemver(ver) {
+  const s = String(ver || '').trim();
+  const m = /\b(\d+\.\d+\.\d+)\b/.exec(s);
+  return m ? m[1] : s;
+}
+function parseAgySemverAtLeast(ver, wantMaj, wantMin, wantPat) {
+  const m = /\b(\d+)\.(\d+)\.(\d+)\b/.exec(String(ver || '').trim());
+  if (!m) return false;
+  const maj = Number(m[1]), min = Number(m[2]), pat = Number(m[3]);
+  if (maj !== wantMaj) return maj > wantMaj;
+  if (min !== wantMin) return min > wantMin;
+  return pat >= wantPat;
+}
+function isBlockedAgyVersion(ver, agentMode = '') {
+  const v = extractCanonicalAgySemver(ver);
   if (!v) return false;
-  if (typeof up !== 'undefined' && up && up.data && up.data.currentVersionBlocked !== undefined) {
-    if (up.data.currentAgyVersion && v === String(up.data.currentAgyVersion).trim()) {
-      return !!up.data.currentVersionBlocked;
+  const mode = String(agentMode || '').trim().toLowerCase();
+  const u = (typeof up !== 'undefined' && up && up.data) ? up.data : null;
+  if (u && u.blockedVersionsDisabled === true) return false;
+  if (u && u.currentVersionBlocked !== undefined && u.currentAgyVersion && v === extractCanonicalAgySemver(u.currentAgyVersion)) {
+    const upMode = String(u.agentMode || '').trim().toLowerCase();
+    if (!mode || !upMode || mode === upMode) {
+      return !!u.currentVersionBlocked;
     }
-    if (!up.data.currentVersionBlocked) return false;
   }
-  return DEFAULT_BLOCKED_AGY_VERSIONS.has(v);
+  if (u && Array.isArray(u.alwaysBlockedVersions) && u.alwaysBlockedVersions.includes(v)) {
+    return true;
+  }
+  if (DEFAULT_BLOCKED_AGY_VERSIONS.has(v)) return true;
+  if (mode === 'custom' && parseAgySemverAtLeast(v, 1, 5, 17)) return true;
+  return false;
 }
 
 function buildAgyVersionBadgeHTML(gwInfo, isMixed = false, opts = {}) {
   if (!gwInfo || !gwInfo.agyVersion) return '';
+  const mode = String(gwInfo.agentMode || '').trim().toLowerCase();
+  const modeCfg = String(gwInfo.agentModeConfig || '').trim().toLowerCase();
   const pending = !!gwInfo.binarySwitchPending;
   const mixed = !!isMixed && !opts.isDisabled;
-  const blocked = !opts.isDisabled && isBlockedAgyVersion(gwInfo.agyVersion);
+  const blocked = !opts.isDisabled && isBlockedAgyVersion(gwInfo.agyVersion, mode);
   const warn = pending || mixed || blocked;
-  if (!warn && !opts.alwaysShow) return '';
-  const tags = [];
-  if (blocked) tags.push('受限版本');
-  if (pending) tags.push('待切换');
-  if (mixed) tags.push('混跑');
-  const label = 'agy ' + gwInfo.agyVersion + (tags.length ? ' · ' + tags.join('/') : '');
+  const isDefault1x = !opts.isDisabled && mode === 'default';
+  if (!warn && !isDefault1x && !opts.alwaysShow) return '';
   const tipParts = ['agy 二进制版本: ' + gwInfo.agyVersion];
-  if (blocked) tipParts.push('已知受限版本 (agy#1890 4x 扣额 / agy#1872), 建议回退至 1.5.16');
+  if (isDefault1x) {
+    tipParts.push('Default Agent 1x 模式' + (modeCfg ? ' (' + modeCfg + ')' : ''));
+  }
+  if (blocked) {
+    const canonV = extractCanonicalAgySemver(gwInfo.agyVersion);
+    if (mode === 'custom' && parseAgySemverAtLeast(canonV, 1, 5, 17) && !DEFAULT_BLOCKED_AGY_VERSIONS.has(canonV)) {
+      tipParts.push('Custom 模式下触发 agy#1890 4x 扣额, 建议切换 AGY_ACP_AGENT_MODE=auto/default 或回退至 1.5.16');
+    } else {
+      tipParts.push('已知受限版本 (agy#1890 4x 扣额 / agy#1872), 建议升级至 1.5.19+ (Default 1x) 或回退至 1.5.16');
+    }
+  }
   if (gwInfo.engineAlive === true) tipParts.push('引擎运行中');
   else if (gwInfo.engineAlive === false) tipParts.push('引擎空闲待命');
   if (pending) tipParts.push('新版本已就绪, 待当前引擎空闲后热切换');
@@ -2367,7 +2398,16 @@ function buildAgyVersionBadgeHTML(gwInfo, isMixed = false, opts = {}) {
     const allVers = Array.isArray(opts.allVersions) && opts.allVersions.length ? ' (' + opts.allVersions.join(', ') + ')' : '';
     tipParts.push('活跃账号池存在多版本混跑' + allVers);
   }
-  return '<span class="pool-badge ver-pill' + (warn ? ' warn' : '') + '" title="' + esc(tipParts.join(' · ')) + '">' + esc(label) + '</span>';
+  if (!warn && isDefault1x) {
+    return '<span class="pool-badge ver-pill" data-agent-mode="default" title="' + esc(tipParts.join(' · ')) + '">' + esc('agy ' + gwInfo.agyVersion + ' · Default 1x') + '</span>';
+  }
+  const tags = [];
+  if (blocked) tags.push('受限版本');
+  if (pending) tags.push('待切换');
+  if (mixed) tags.push('混跑');
+  const label = 'agy ' + gwInfo.agyVersion + (tags.length ? ' · ' + tags.join('/') : '');
+  const modeAttr = isDefault1x ? ' data-agent-mode="default"' : '';
+  return '<span class="pool-badge ver-pill' + (warn ? ' warn' : '') + '"' + modeAttr + ' title="' + esc(tipParts.join(' · ')) + '">' + esc(label) + '</span>';
 }
 
 const WORKER_RSS_DEFAULT_MB = 260;
@@ -3338,11 +3378,15 @@ function renderBanners(d, rootData = d) {
   }
   const upData = (typeof up !== 'undefined' && up && up.data) ? up.data : null;
   const runningAgyVer = String((upData && upData.currentAgyVersion) || gw.agyVersion || '').trim();
+  const runningAgentMode = String((upData && upData.agentMode) || gw.agentMode || '').trim().toLowerCase();
   const isCurrentBlocked = (upData && upData.currentVersionBlocked === true)
-    || (!(upData && upData.currentVersionBlocked === false) && isBlockedAgyVersion(runningAgyVer));
+    || (!(upData && upData.currentVersionBlocked === false) && isBlockedAgyVersion(runningAgyVer, runningAgentMode));
   if (isCurrentBlocked) {
-    const warnText = String((upData && upData.blockedVersionWarning) || '').trim()
-      || ('当前运行 agy ' + runningAgyVer + ' 属于已知受限版本 (agy#1890 4x 扣额 / agy#1872), 建议回退至 1.5.16 或等待 1.5.19+');
+    const canonRunVer = extractCanonicalAgySemver(runningAgyVer);
+    const defaultWarnMsg = (runningAgentMode === 'custom' && parseAgySemverAtLeast(canonRunVer, 1, 5, 17) && !DEFAULT_BLOCKED_AGY_VERSIONS.has(canonRunVer))
+      ? ('当前运行 agy ' + runningAgyVer + ' 处于 Custom 模式 (触发 agy#1890 4x 扣额), 建议切换 AGY_ACP_AGENT_MODE=auto/default 或回退至 1.5.16')
+      : ('当前运行 agy ' + runningAgyVer + ' 属于已知受限版本 (agy#1890 4x 扣额 / agy#1872), 建议升级至 1.5.19+ (Default 1x) 或回退至 1.5.16');
+    const warnText = String((upData && upData.blockedVersionWarning) || '').trim() || defaultWarnMsg;
     parts.push('<div class="alert-strip canary" data-blocked-agy="1"><div class="lhs"><span class="ic-badge">' + svg('triangle-alert') + '</span>' +
       '<b>agy 受限版本告警</b>' + (runningAgyVer ? '<span class="route-chip">agy ' + esc(runningAgyVer) + '</span>' : '') +
       '<span class="dim">' + esc(warnText) + '</span></div></div>');
@@ -4534,7 +4578,10 @@ function renderUpgrade() {
   const wrap = document.getElementById('up');
   wrap.hidden = !st && !checkErr && !curBlocked;
   if (!st) {
-    if (!checkErr && !curBlocked) return;
+    if (!checkErr && !curBlocked) {
+      document.getElementById('up-dot').hidden = true;
+      return;
+    }
     const btn = document.getElementById('up-btn');
     btn.classList.remove('has');
     document.getElementById('up-dot').hidden = false;
@@ -4542,7 +4589,7 @@ function renderUpgrade() {
     document.getElementById('up-note').textContent = curBlocked ? '受限版本' : '状态异常';
     let errHTML = '';
     if (curVer) errHTML += '<div class="up-rows">' + upRow('agy', esc(curVer), curBlocked ? '受限版本' : '') + '</div>';
-    if (curBlocked) errHTML += '<div class="up-msg bad">' + esc(blockedWarn || ('当前 agy ' + curVer + ' 属于受限版本，建议回退至 1.5.16')) + '</div>';
+    if (curBlocked) errHTML += '<div class="up-msg bad">' + esc(blockedWarn || ('当前 agy ' + curVer + ' 属于受限版本，建议升级至 1.5.19+ (Default 1x) 或回退至 1.5.16')) + '</div>';
     if (checkErr) errHTML += '<div class="up-state">' + esc(checkErr) + '</div>';
     if (up.msg) errHTML += '<div class="up-msg ' + up.msg.cls + '">' + esc(up.msg.text) + '</div>';
     document.getElementById('up-body').innerHTML = errHTML;
@@ -4568,7 +4615,7 @@ function renderUpgrade() {
     + (modeSub ? upRow('模式', esc(modeSub)) : '')
     + upRow('网关', esc((cur.gateway || '--').slice(0, 12))) + '</div>';
   if (curBlocked) {
-    html += '<div class="up-msg bad">' + esc(blockedWarn || ('当前 agy ' + (curVer || cur.agy || '') + ' 属于受限版本，建议回退至 1.5.16')) + '</div>';
+    html += '<div class="up-msg bad">' + esc(blockedWarn || ('当前 agy ' + (curVer || cur.agy || '') + ' 属于受限版本，建议升级至 1.5.19+ (Default 1x) 或回退至 1.5.16')) + '</div>';
   }
   if (c && effState !== 'applied') {
     const kindTxt = c.kind && Object.hasOwn(UP_KIND, c.kind) ? UP_KIND[c.kind] : (c.kind || '');

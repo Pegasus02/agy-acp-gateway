@@ -53,7 +53,7 @@ The gateway serves AI APIs on `:18890` and a web admin console on `:18891`. All 
 ### Requirements
 
 - OS: Linux (`linux_amd64` / `linux_arm64`), macOS (`darwin_amd64` / `darwin_arm64`), or Windows with WSL2.
-- Official `agy` CLI installed at `~/.local/bin/agy`. Version **`1.5.16`** is recommended by default (`1.5.17`–`1.5.19` bill `--agent` custom agents at 4x; the gateway can manually switch to latest `1.5.19+` at 1x via Default Agent mode).
+- Official `agy` CLI installed at `~/.local/bin/agy`. Both **`1.5.16`** (Custom Agent 1x) and **`>=1.5.19`** (Default Agent 1x under `AGY_ACP_AGENT_MODE=auto`) run at **1.0x** quota; `1.5.17` and `1.5.18` are blocked by default.
 - Python `3.10+` to apply the `900K` context patch; download `agy-acp-gateway` from [Releases](https://github.com/yuhxuiao/agy-acp-gateway/releases) or build from source with Go `1.26+`.
 
 ### 1. Prepare Binaries
@@ -81,6 +81,14 @@ cp .env.example deploy/.env
 # Edit deploy/.env and set AGY_API_KEYS (plus AGY_UPSTREAM_PROXY if needed)
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
+
+> **Safe container upgrade**: Tag the running container's `.Image` before rebuilding, then restart in a single atomic command (or via detached `deploy/prod-upgrader/hot_deploy.sh`) — never split `stop` and `up` across two separate commands:
+> ```bash
+> cd deploy
+> IMG="$(docker inspect -f '{{.Image}}' agy-acp-gateway)" && docker image tag "$IMG" "agy-acp-gateway:prev-gw-$(printf '%.12s' "${IMG#sha256:}")"
+> docker compose build agy-acp-gateway
+> docker compose stop -t 20 agy-acp-gateway && docker compose up -d --no-build agy-acp-gateway
+> ```
 
 **Option B: Run directly on host**
 
@@ -363,9 +371,10 @@ Most setups only edit the first four variables. Full list is in [`.env.example`]
 | `AGY_PREFILL_CANCEL_MIN_ELAPSED_SEC` / `GRACE_SEC` | `30` / `45` | Keep slow requests (`>=30s`) running for `45s` if the client disconnects so a retry can reuse the result |
 | `AGY_MEDIA_RELAY_MAX_BYTES` / `MAX_FILES` | `20971520` / `3` | Per-file byte limit (`20 MiB` default) and max files per request for Media Relay |
 | `AGY_CONV_KEEP_DAYS` / `AGY_ACP_LOG_MAX_MB` | `4` *(Compose)* / `64` | Conversation retention days and per-account worker log size cap (MiB) |
-| `AGY_ACP_AGENT_MODE` | `auto` | ACP agent mode: `auto` (`<=1.5.16` -> `custom`, `>=1.5.17` -> `default` 1x + `PreToolUse` hook), `custom`, or `default` |
+| `AGY_CONV_MAX_MB` | `1536` | Per-account conversation disk budget (MiB); prunes oldest inactive conversation data and orphan artifacts when exceeded |
+| `AGY_ACP_AGENT_MODE` | `auto` | ACP agent mode: `auto` (`<=1.5.16` -> `custom` 1x, `>=1.5.19` -> `default` 1x + `PreToolUse` hook), `custom`, or `default` |
 | `AGY_ACP_SHADOW_BUILTIN_SKILLS` | `0` | Set `1` in Default Agent mode to shadow built-in `<skills>` stubs (`-4.1 KB` system prompt) |
-| `AGY_BLOCKED_VERSIONS` | `1.5.17,1.5.18,1.5.19` | Upstream `agy` versions skipped automatically by the upgrader (set `none` or pass `--allow-blocked` to manually switch to latest) |
+| `AGY_BLOCKED_VERSIONS` | `1.5.17,1.5.18` | Mode-aware blocked `agy` versions (`1.5.17` & `1.5.18` blocked by default; `>=1.5.17` also blocked when `AGY_ACP_AGENT_MODE=custom`; `1.5.16` kept as rollback anchor) |
 
 #### Upgrading `agy` & Running Tests
 
@@ -433,11 +442,11 @@ Text PDFs work out of the box on all models. Scanned PDFs, audio, and video requ
 
 ## Recent Releases
 
+- **`v2.4.1` (2026-11-29)**: Mode-aware `>=1.5.19` Default Agent 1x version policy (`1.5.17` & `1.5.18` blocked by default, `1.5.16` rollback anchor preserved), per-account `AGY_CONV_MAX_MB=1536` disk budget and orphan cleanup, Gemini schema enum sanitization, durable `fsync` atomic file writes, and detached `hot_deploy.sh` with `prev-gw-<sha12>` rollback tagging.
+- **`v2.4.0` (2026-11-29)**: Added Default Agent 1x mode (`AGY_ACP_AGENT_MODE=auto`) with `PreToolUse` safety hooks for `agy >=1.5.19` at 1.0x quota, reversible `1.5.16` / latest switching in the upgrader, and single-process `ws-media` (`-121 MiB` RAM).
+- **`v2.3.27` (2026-11-28)**: Zero-copy streaming for `/v1/images/*` and `ReadAt` SQLite image extraction, isolated image-gen cooldowns from chat pools, and stream-idle / worker admission fixes.
 - **`v2.3.26` (2026-11-27)**: Unified `gemini-3.1-flash-image` across `/v1/images/*`, `/v1/chat/completions`, and `/v1beta` (JPEG/PNG output, 50% lower RAM); added separate idle and burst worker limits plus automatic hibernation during tool waits; simplified console labels and docs.
 - **`v2.3.24` (2026-11-27)**: Added live 5-hour tool check presets (`80%` / `88%` / `93%`), automatic relaxation near reset, per-account `Shared Account` toggle, and Google AI Ultra `5x` detection (PR #10).
-- **`v2.3.23` (2026-11-27)**: Built-in text PDF support on all models, plus opt-in Gemini scanned PDF, audio, and video support (`AGY_MEDIA_RELAY=1`).
-- **`v2.3.21` - `v2.3.22` (2026-11-27)**: Cross-account idle worker hibernation, `VALIDATION_REQUIRED` verify + recheck flow, automatic retry on token refresh `401`, and image support in MCP tool results.
-- **`v2.3.20` (2026-11-26)**: Added `/v1/images/*` endpoints, expanded chat models to 11, added `HEIC`/`HEIF` image support, and restored client `WebFetch`.
 
 ---
 

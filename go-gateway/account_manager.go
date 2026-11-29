@@ -2910,11 +2910,7 @@ func (am *AccountManager) saveToDiskLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := am.filePath + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, am.filePath)
+	return writeAtomicFileWithPerm(am.filePath, append(b, '\n'), 0o600, false)
 }
 
 func (am *AccountManager) AccountHomeDir(accountID string) string {

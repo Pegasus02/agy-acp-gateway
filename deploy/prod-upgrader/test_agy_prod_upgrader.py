@@ -657,7 +657,10 @@ class UpgraderTest(unittest.TestCase):
             "        r = subprocess.run(cmd, env=env)\n"
             "        sys.exit(r.returncode)\n"
             "elif args and args[0] == 'inspect':\n"
-            "    print('startedAt=now image=local health=healthy restarts=0')\n"
+            "    if '{{.Image}}' in args:\n"
+            "        print('sha256:' + '1' * 64)\n"
+            "    else:\n"
+            "        print('startedAt=now image=local health=healthy restarts=0')\n"
         )
         (shim_dir / "docker").chmod(0o755)
 
@@ -1704,7 +1707,10 @@ class UpgraderTest(unittest.TestCase):
             "    else:\n"
             "        sys.exit(subprocess.run(cmd, env=env).returncode)\n"
             "elif args and args[0] == 'inspect':\n"
-            "    print('startedAt=now image=local health=healthy restarts=0')\n"
+            "    if '{{.Image}}' in args:\n"
+            "        print('sha256:' + '1' * 64)\n"
+            "    else:\n"
+            "        print('startedAt=now image=local health=healthy restarts=0')\n"
         )
         (shim_dir / "docker").chmod(0o755)
 
@@ -1877,16 +1883,17 @@ class UpgraderTest(unittest.TestCase):
         return d
 
     def test_blocked_agy_versions_default_override_and_custom_parsing(self):
-        with self._env_without("AGY_BLOCKED_VERSIONS"):
+        with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"):
             default_map = self.m.blocked_agy_versions()
             self.assertEqual(default_map, self.m.DEFAULT_BLOCKED_AGY_VERSIONS)
-            self.assertIn("1.5.17", default_map)
-            self.assertIn("1.5.18", default_map)
-            self.assertIn("1.5.19", default_map)
+            self.assertEqual(default_map, self.m.ALWAYS_BLOCKED_AGY_VERSIONS)
+            self.assertEqual(set(default_map.keys()), {"1.5.17", "1.5.18"})
             self.assertIn("agy#1890", default_map["1.5.17"])
+            self.assertIn("agy#1872", default_map["1.5.17"])
+            self.assertIn("agy#1890", default_map["1.5.18"])
             self.assertIn("agy#1872", default_map["1.5.18"])
-            self.assertIn("agy#1916", default_map["1.5.19"])
             self.assertNotIn("1.5.16", default_map)
+            self.assertNotIn("1.5.19", default_map)
             self.assertNotIn("1.5.20", default_map)
             # Mutating returned dict must not mutate module constant
             default_map["9.9.9"] = "mutated"
@@ -1982,6 +1989,7 @@ class UpgraderTest(unittest.TestCase):
             "history": [],
         })
         with self._env_without("AGY_BLOCKED_VERSIONS"), \
+                mock.patch.object(self.m, "fetch_gateway_agent_mode", return_value="auto"), \
                 mock.patch.object(self.m, "latest_release", return_value={"tag_name": "1.5.20"}), \
                 mock.patch.object(self.m, "fetch_pool_view", return_value={}), \
                 mock.patch.object(self.m, "download_g1", return_value="g1 ok") as dl_mock, \
@@ -2406,6 +2414,7 @@ class UpgraderTest(unittest.TestCase):
         # 1. G5 failure in cmd_check blocks candidate promotion before G3/G4 run (never ready!)
         with self._env_without("AGY_BLOCKED_VERSIONS"), \
                 self._env_without("AGY_SKIP_G5_MEDIA_CHECK"), \
+                mock.patch.object(self.m, "fetch_gateway_agent_mode", return_value="auto"), \
                 mock.patch.object(self.m, "latest_release", return_value={"tag_name": "1.5.20"}), \
                 mock.patch.object(self.m, "fetch_pool_view", return_value={}), \
                 mock.patch.object(self.m, "download_g1", return_value="g1 ok"), \
@@ -2683,14 +2692,496 @@ class UpgraderTest(unittest.TestCase):
         self.assertTrue(by_ver["1.5.19"]["current"])
         self.assertFalse(by_ver["1.5.16"]["current"])
 
-        # 4. cmd_switch toggles cleanly back to 1.5.16 (no --allow-blocked needed) and refuses 1.5.19 without --allow-blocked
-        with self._env_without("AGY_BLOCKED_VERSIONS"), self._env_without("AGY_ALLOW_BLOCKED_VERSIONS"):
+        # 4. cmd_switch toggles cleanly back to 1.5.16 (no --allow-blocked needed) and refuses 1.5.19 without --allow-blocked when mode is unknown
+        with self._env_without("AGY_BLOCKED_VERSIONS"), self._env_without("AGY_ALLOW_BLOCKED_VERSIONS"), self._env_without("AGY_ALLOW_BLOCKED_VERSION"), \
+                mock.patch.object(self.m, "fetch_gateway_agent_mode", return_value="unknown"):
             self.assertEqual(self.m.cmd_switch(types.SimpleNamespace(target="1.5.16", allow_blocked=False)), 0)
             self.assertEqual(self.m.current_agy_dir(), d16)
             with self.assertRaisesRegex(RuntimeError, "refusing to switch to blocked agy 1.5.19"):
                 self.m.cmd_switch(types.SimpleNamespace(target="1.5.19", allow_blocked=False))
             self.assertEqual(self.m.cmd_switch(types.SimpleNamespace(target="1.5.19", allow_blocked=True)), 0)
             self.assertEqual(self.m.current_agy_dir().name, cand["installed"])
+
+    def test_fetch_gateway_agent_mode_and_mode_aware_blocking_and_persisted_fallback(self):
+        # Write a poison .env in ROOT to prove fetch_gateway_agent_mode NEVER reads .env
+        (self.root / ".env").write_text("AGY_ACP_AGENT_MODE=custom\n")
+
+        class FakeHTTPResp:
+            def __init__(self, payload, status=200):
+                self._raw = json.dumps(payload).encode("utf-8")
+                self.status = status
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        # 1. fetch_gateway_agent_mode handles auto, default, custom, legacy_custom (missing field), and unknown
+        for payload, expected in (
+            ({"enabled": True, "agentModeConfig": "auto"}, "auto"),
+            ({"enabled": True, "agentModeConfig": "default"}, "default"),
+            ({"enabled": True, "agentModeConfig": "custom"}, "custom"),
+            ({"enabled": True, "engine": {"alive": True}}, "legacy_custom"),
+        ):
+            seen_req = []
+            def fake_urlopen(req, timeout=5, _resp=payload):
+                seen_req.append((req.full_url, req.headers.get("X-api-key")))
+                return FakeHTTPResp(_resp)
+            with mock.patch.object(self.m, "gateway_key", return_value="sec-key-123"), \
+                    mock.patch.object(self.m.urllib.request, "urlopen", side_effect=fake_urlopen):
+                self.assertEqual(self.m.fetch_gateway_agent_mode(), expected)
+            self.assertEqual(seen_req, [(f"http://127.0.0.1:{self.m.DASH_PORT}/api/upgrade", "sec-key-123")])
+
+        with mock.patch.object(self.m, "gateway_key", side_effect=RuntimeError("docker exec failed")):
+            self.assertEqual(self.m.fetch_gateway_agent_mode(), "unknown")
+        with mock.patch.object(self.m, "gateway_key", return_value="k"), \
+                mock.patch.object(self.m.urllib.request, "urlopen", side_effect=OSError("connection refused")):
+            self.assertEqual(self.m.fetch_gateway_agent_mode(), "unknown")
+
+        # 2. allow_blocked_env accepts BOTH AGY_ALLOW_BLOCKED_VERSIONS=1 and AGY_ALLOW_BLOCKED_VERSION=1
+        with self._env_without("AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"):
+            self.assertFalse(self.m.allow_blocked_env())
+        with mock.patch.dict(os.environ, {"AGY_ALLOW_BLOCKED_VERSIONS": "1"}, clear=False):
+            self.assertTrue(self.m.allow_blocked_env())
+        with self._env_without("AGY_ALLOW_BLOCKED_VERSIONS"), \
+                mock.patch.dict(os.environ, {"AGY_ALLOW_BLOCKED_VERSION": "1"}, clear=False):
+            self.assertTrue(self.m.allow_blocked_env())
+
+        # 3. blocked_agy_reason mode matrix
+        with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"):
+            for mode in ("auto", "default", "custom", "legacy_custom", "unknown"):
+                self.assertIsNone(self.m.blocked_agy_reason("1.5.16", agent_mode_config=mode))
+                for always_blk in ("1.5.17", "1.5.18"):
+                    r_blk = self.m.blocked_agy_reason(always_blk, agent_mode_config=mode)
+                    self.assertIsNotNone(r_blk)
+                    self.assertIn("agy#1890", r_blk)
+                    self.assertIn("agy#1872", r_blk)
+            for ok_mode in ("auto", "default"):
+                self.assertIsNone(self.m.blocked_agy_reason("1.5.19", agent_mode_config=ok_mode))
+                self.assertIsNone(self.m.blocked_agy_reason("1.5.20", agent_mode_config=ok_mode))
+            for bad_mode in ("custom", "legacy_custom", "unknown"):
+                for ver in ("1.5.19", "1.5.20"):
+                    r_bad = self.m.blocked_agy_reason(ver, agent_mode_config=bad_mode)
+                    self.assertIsNotNone(r_bad, f"{ver} must be blocked under {bad_mode}")
+                    self.assertIn("agy#1890", r_bad)
+
+        # Explicit AGY_BLOCKED_VERSIONS wins first (none unblocks all; explicit list blocks listed)
+        with mock.patch.dict(os.environ, {"AGY_BLOCKED_VERSIONS": "none"}, clear=False):
+            self.assertIsNone(self.m.blocked_agy_reason("1.5.18", agent_mode_config="custom"))
+            self.assertIsNone(self.m.blocked_agy_reason("1.5.19", agent_mode_config="unknown"))
+        with mock.patch.dict(os.environ, {"AGY_BLOCKED_VERSIONS": "1.5.19:explicit-pin"}, clear=False):
+            self.assertEqual(self.m.blocked_agy_reason("1.5.19", agent_mode_config="auto"), "explicit-pin")
+            self.assertIsNone(self.m.blocked_agy_reason("1.5.20", agent_mode_config="custom"))
+
+        # 4. cmd_check persists gatewayAgentModeConfig="default", stages 1.5.19 without --allow-blocked,
+        #    survives transient "unknown" on reconcile, and fails closed on apply/switch if mode turns "custom" or "unknown"
+        self._setup_agy_symlink("1.5.16-aaaa1111", "agy-1516")
+        def fake_patch(stage):
+            (stage / "agy-acp-900k").write_bytes(b"patched-1519-mode")
+            return "patched ok"
+
+        with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"), \
+                mock.patch.object(self.m, "fetch_gateway_agent_mode", return_value="default"), \
+                mock.patch.object(self.m, "latest_release", return_value={"tag_name": "1.5.19"}), \
+                mock.patch.object(self.m, "fetch_pool_view", return_value={}), \
+                mock.patch.object(self.m, "download_g1", return_value="g1 ok"), \
+                mock.patch.object(self.m, "patch_g2", side_effect=fake_patch), \
+                mock.patch.object(self.m, "media_strict_g5", return_value="g5 ok"), \
+                mock.patch.object(self.m, "contract_g3", return_value="g3 ok"), \
+                mock.patch.object(self.m, "live_g4", return_value="g4 ok"):
+            self.assertEqual(self.m.cmd_check(types.SimpleNamespace(force=False, allow_blocked=False)), 0)
+
+        st_ready = self.m.load_state()
+        self.assertEqual(st_ready["gatewayAgentModeConfig"], "default")
+        self.assertEqual(st_ready["candidate"]["version"], "1.5.19")
+        self.assertEqual(st_ready["candidate"]["state"], "ready")
+
+        # Transient restart ("unknown") during cmd_check preserves persisted gatewayAgentModeConfig="default" and keeps ready candidate!
+        with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"), \
+                mock.patch.object(self.m, "fetch_gateway_agent_mode", return_value="unknown"):
+            self.assertEqual(self.m.cmd_check(types.SimpleNamespace(force=False, allow_blocked=False)), 0)
+        st_after_transient = self.m.load_state()
+        self.assertEqual(st_after_transient["gatewayAgentModeConfig"], "default")
+        self.assertEqual(st_after_transient["candidate"]["state"], "ready")
+
+        # Apply while live mode is "unknown" MUST fail closed (refusing to apply 1.5.19 when gateway mode cannot be verified)
+        cand_id = st_after_transient["candidate"]["id"]
+        cand_sha = st_after_transient["candidate"]["sha256"]
+        self.approve(cand_id, cand_sha)
+        with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"), \
+                mock.patch.object(self.m, "fetch_gateway_agent_mode", return_value="unknown"):
+            self.assertEqual(self.m.cmd_apply(types.SimpleNamespace(allow_blocked=False)), 1)
+        self.assertEqual(self.m.load_state()["candidate"]["state"], "failed")
+
+        # Install 1.5.19 under live "auto" mode -> list_installed_agy_versions reports blocked=False (and falls back to persisted on "unknown")
+        d19 = self.m.AGY_DIR / "1.5.19-bbbb2222"
+        d19.mkdir(parents=True, exist_ok=True)
+        (d19 / "agy-acp-900k").write_text("agy-1519")
+        with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"), \
+                mock.patch.object(self.m, "fetch_gateway_agent_mode", return_value="auto"):
+            vers_live = {x["version"]: x for x in self.m.list_installed_agy_versions()}
+            self.assertFalse(vers_live["1.5.19"]["blocked"])
+            # cmd_switch to 1.5.19 succeeds WITHOUT --allow-blocked when live mode is "auto"
+            self.assertEqual(self.m.cmd_switch(types.SimpleNamespace(target="1.5.19", allow_blocked=False)), 0)
+            self.assertEqual(self.m.current_agy_dir(), d19)
+
+        with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"), \
+                mock.patch.object(self.m, "fetch_gateway_agent_mode", return_value="unknown"):
+            # Falls back to persisted gatewayAgentModeConfig="auto" for versions listing
+            vers_fallback = {x["version"]: x for x in self.m.list_installed_agy_versions()}
+            self.assertFalse(vers_fallback["1.5.19"]["blocked"])
+            # Switching back to 1.5.16 works even when gateway is down ("unknown"), while switching to 1.5.19 fails closed!
+            self.assertEqual(self.m.cmd_switch(types.SimpleNamespace(target="1.5.16", allow_blocked=False)), 0)
+            with self.assertRaisesRegex(RuntimeError, "refusing to switch to blocked agy 1.5.19"):
+                self.m.cmd_switch(types.SimpleNamespace(target="1.5.19", allow_blocked=False))
+
+    def test_test_container_writes_validated_agent_mode_and_probes_dash_port_for_1517_plus(self):
+        self.m.TOKEN.parent.mkdir(parents=True, exist_ok=True)
+        self.m.TOKEN.write_text('{"token":"ok"}')
+        stage = self.root / "agy-1.5.19-20261129T000000Z"
+        stage.mkdir()
+        cand_bin = stage / "agy-acp-900k"
+        cand_bin.write_text("bin")
+
+        # 1. Newline injection in AGY_ACP_AGENT_MODE is rejected before docker run
+        with mock.patch.dict(os.environ, {"AGY_ACP_AGENT_MODE": "default\nLD_PRELOAD=/tmp/bad.so"}, clear=False):
+            with self.assertRaises(ValueError):
+                with self.m.test_container(cand_bin, stage, (self.m.TOKEN, "")):
+                    pass
+
+        # 2. Valid AGY_ACP_AGENT_MODE is written into 0600 test.env, and >=1.5.17 probes 127.0.0.1:18891/api/upgrade via docker exec
+        captured_env_text = []
+        seen_cmds = []
+        seen_urls = []
+
+        class HealthResp:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def spy_urlopen(url_or_req, timeout=2):
+            u = url_or_req if isinstance(url_or_req, str) else url_or_req.full_url
+            seen_urls.append(u)
+            if "/api/upgrade" in u and f":{self.m.TEST_PORT}" in u:
+                raise AssertionError(f"test_container must NEVER probe /api/upgrade on TEST_PORT: {u}")
+            return HealthResp()
+
+        cap_payload = {"enabled": True, "agentMode": "default", "agentModeConfig": "default"}
+
+        def spy_run(cmd, **kw):
+            argv = [str(x) for x in cmd]
+            seen_cmds.append(argv)
+            if argv[:2] == ["docker", "run"]:
+                idx = argv.index("--env-file")
+                captured_env_text.append(Path(argv[idx + 1]).read_text(encoding="utf-8"))
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if argv[:3] == ["docker", "exec", self.m.TEST_CONTAINER]:
+                return types.SimpleNamespace(returncode=0, stdout=json.dumps(cap_payload), stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.dict(os.environ, {"AGY_ACP_AGENT_MODE": "default"}, clear=False), \
+                mock.patch.object(self.m, "run", side_effect=spy_run), \
+                mock.patch.object(self.m.urllib.request, "urlopen", side_effect=spy_urlopen):
+            with self.m.test_container(cand_bin, stage, (self.m.TOKEN, "")):
+                pass
+
+        self.assertEqual(len(captured_env_text), 1)
+        self.assertIn("AGY_ACP_AGENT_MODE=default\n", captured_env_text[0])
+        exec_cmds = [c for c in seen_cmds if c[:3] == ["docker", "exec", self.m.TEST_CONTAINER]]
+        self.assertEqual(len(exec_cmds), 1)
+        self.assertIn("127.0.0.1:18891/api/upgrade", exec_cmds[0][-1])
+        self.assertIn("--hook-deny-native", exec_cmds[0][-1])
+        self.assertTrue(all("/api/upgrade" not in u for u in seen_urls))
+
+        # 3. Pre-v2.4.0 container image (missing agentModeConfig) fails closed and still removes TEST_CONTAINER
+        cap_payload = {"enabled": True}
+        seen_cmds.clear()
+        with mock.patch.dict(os.environ, {"AGY_ACP_AGENT_MODE": "auto"}, clear=False), \
+                mock.patch.object(self.m, "run", side_effect=spy_run), \
+                mock.patch.object(self.m.urllib.request, "urlopen", side_effect=spy_urlopen):
+            with self.assertRaisesRegex(RuntimeError, "Default Agent 1x"):
+                with self.m.test_container(cand_bin, stage, (self.m.TOKEN, "")):
+                    pass
+        self.assertGreaterEqual(sum(1 for c in seen_cmds if c[:3] == ["docker", "rm", "-f"]), 2)
+
+    def test_prune_installed_agy_always_preserves_1516_rollback_anchor(self):
+        agy = self.m.AGY_DIR
+        agy.mkdir(parents=True, exist_ok=True)
+        self.m.PUBLIC.mkdir(parents=True, exist_ok=True)
+
+        def mk_agy(name, mtime):
+            d = agy / name
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "agy-acp-900k").write_text(name)
+            os.utime(d, (mtime, mtime))
+            return d
+
+        d15 = mk_agy("1.5.15-15151515", 1_700_000_100)
+        d16 = mk_agy("1.5.16-16161616", 1_700_000_200)
+        d18 = mk_agy("1.5.18-18181818", 1_700_000_250)
+        d19 = mk_agy("1.5.19-19191919", 1_700_000_300)
+        d20 = mk_agy("1.5.20-20202020", 1_700_000_400)
+        self.m.switch_current(d20)
+        (self.m.PUBLIC / "engine.json").write_text(json.dumps({
+            "alive": True,
+            "running": f"/data/agy/{d20.name}/agy-acp-900k",
+            "current": f"/data/agy/{d20.name}/agy-acp-900k",
+        }))
+
+        with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"):
+            removed = self.m.prune_installed_agy({"candidate": None, "gatewayAgentModeConfig": "auto"}, keep=2)
+
+        self.assertEqual(sorted(removed), sorted([d15.name, d18.name]))
+        self.assertTrue(d20.is_dir())
+        self.assertTrue(d19.is_dir())
+        self.assertTrue(d16.is_dir(), "newest valid <=1.5.16 rollback anchor must ALWAYS be preserved")
+
+    def test_dockerfile_compose_gateway_release_rollback_tags_and_hot_deploy(self):
+        import fcntl
+        import http.server
+        import subprocess
+        import threading
+        import time
+
+        # 1. Dockerfile & docker-compose.yml invariants
+        dockerfile = (HERE.parent / "Dockerfile").read_text(encoding="utf-8")
+        chmod_pos = dockerfile.index("RUN chmod 555 /app/bin/agy-acp-900k")
+        arg_pos = dockerfile.index("ARG AGY_GW_SHA256=unknown")
+        self.assertGreater(arg_pos, chmod_pos, "ARG declarations must come AFTER RUN chmod 555 to preserve cache layers")
+        for expected in (
+            "ARG AGY_RELEASE_NAME=manual",
+            "ARG AGY_BUILT_AT=unknown",
+            'io.agy.gateway.sha256="$AGY_GW_SHA256"',
+            'io.agy.gateway.release="$AGY_RELEASE_NAME"',
+            'org.opencontainers.image.created="$AGY_BUILT_AT"',
+            "AGY_CONV_KEEP_DAYS=4",
+            "AGY_CONV_MAX_MB=1536",
+            "AGY_ACP_LOG_KEEP_DAYS=3",
+            "AGY_ACP_LOG_MAX_MB=64",
+            "AGY_APP_CONV_DIR=off",
+        ):
+            self.assertIn(expected, dockerfile)
+
+        compose = (HERE.parent / "docker-compose.yml").read_text(encoding="utf-8")
+        for expected in (
+            'AGY_CONV_MAX_MB: "${AGY_CONV_MAX_MB:-1536}"',
+            'AGY_ACP_LOG_MAX_MB: "${AGY_ACP_LOG_MAX_MB:-64}"',
+            'AGY_APP_CONV_DIR: "${AGY_APP_CONV_DIR:-off}"',
+            "hot_deploy.sh",
+        ):
+            self.assertIn(expected, compose)
+
+        # 2. gateway_release.sh pre-build image tagging, previous-image.json (0600), previous-gateway.<sha12> preservation, and rollback
+        prod_root = self.root / "prod-atomic"
+        (prod_root / "bin").mkdir(parents=True)
+        (prod_root / "upgrader").mkdir(parents=True)
+        (prod_root / "Dockerfile").write_text("FROM scratch\n")
+        (prod_root / "bin" / "agy-acp-gateway").write_text("live-gw-v1")
+        prev_gw_sha = self.m.sha256(prod_root / "bin" / "agy-acp-gateway")
+        prev_sha12 = prev_gw_sha[:12]
+        (prod_root / "data" / "agy" / "1.5.16-aaaa1111").mkdir(parents=True)
+        (prod_root / "data" / "agy" / "1.5.16-aaaa1111" / "agy-acp-900k").write_text("agy-bin")
+        (prod_root / "data" / "agy" / "current").symlink_to("1.5.16-aaaa1111")
+        for sname in ("gateway_release.sh", "hot_deploy.sh"):
+            dst = prod_root / "upgrader" / sname
+            dst.write_text((HERE / sname).read_text(encoding="utf-8"), encoding="utf-8")
+            dst.chmod(0o755)
+
+        cand_bin = self.root / "cand-gw-v2"
+        cand_bin.write_text("candidate-gw-v2-binary")
+        cand_sha = self.m.sha256(cand_bin)
+        cand_sha12 = cand_sha[:12]
+
+        shim_dir = self.root / "shims-atomic"
+        shim_dir.mkdir()
+        docker_log = self.root / "docker-calls.jsonl"
+        live_image_id = "sha256:" + "a" * 64
+
+        (shim_dir / "sha256sum").write_text(
+            "#!/usr/bin/env python3\nimport hashlib, pathlib, sys\n"
+            "print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() + '  ' + sys.argv[1])\n"
+        )
+        (shim_dir / "sha256sum").chmod(0o755)
+        (shim_dir / "curl").write_text(
+            "#!/usr/bin/env python3\nimport sys\nargs = sys.argv[1:]\n"
+            "url = [a for a in args if a.startswith('http://')][-1]\n"
+            "if '%{http_code}' in args: sys.stdout.write('401')\n"
+            "elif url.endswith('/v1/models'): sys.stdout.write('{\"data\":[{\"id\":\"gemini-3.8-flash\"}]}')\n"
+            "elif url.endswith('/v1beta/models'): sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-3.8-flash\"}]}')\n"
+            "elif url.endswith('/api/dashboard'): sys.stdout.write('{\"geminiPool\":{}}')\n"
+            "elif url.endswith('/api/upgrade'): sys.stdout.write('{\"enabled\":true}')\n"
+        )
+        (shim_dir / "curl").chmod(0o755)
+        (shim_dir / "docker").write_text(
+            "#!/usr/bin/env python3\nimport json, os, subprocess, sys\nargs = sys.argv[1:]\n"
+            f"with open({str(docker_log)!r}, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write(json.dumps(args) + '\\n')\n"
+            "if args[:2] == ['run', '--rm'] and 'sha256sum' in args:\n"
+            f"    print({cand_sha!r} + '  /app/bin/agy-acp-gateway')\n"
+            "elif args and args[0] == 'exec':\n"
+            "    env = dict(os.environ, AGY_API_KEYS='k-secret')\n"
+            "    i = 1\n"
+            "    while i < len(args) and args[i] == '-e':\n"
+            "        k, v = args[i + 1].split('=', 1); env[k] = v; i += 2\n"
+            "    i += 1; cmd = args[i:]\n"
+            "    if cmd[:2] == ['sha256sum', '/app/bin/agy-acp-gateway']:\n"
+            f"        print({cand_sha!r} + '  /app/bin/agy-acp-gateway')\n"
+            "    else:\n"
+            "        sys.exit(subprocess.run(cmd, env=env).returncode)\n"
+            "elif args and args[0] == 'inspect':\n"
+            "    if '{{.Image}}' in args:\n"
+            f"        print({live_image_id!r})\n"
+            "    else:\n"
+            "        print('startedAt=now image=local health=healthy restarts=0')\n"
+        )
+        (shim_dir / "docker").chmod(0o755)
+
+        smoke_state = {"status": 200, "body": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "OK"}]}}
+
+        class SmokeSrv(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                b = json.dumps(smoke_state["body"]).encode()
+                self.send_response(smoke_state["status"])
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), SmokeSrv)
+        gw_port = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base_env = dict(
+                os.environ,
+                PATH=f"{shim_dir}:{os.environ.get('PATH', '')}",
+                AGY_PROD_ROOT=str(prod_root),
+                AGY_GW_PORT=str(gw_port),
+                AGY_DASH_PORT=str(gw_port + 1),
+            )
+
+            # 2a. Lock contention: holding upgrade.lock causes hot_deploy.sh to fail immediately with flock -n
+            lock_path = prod_root / "upgrader" / "state" / "upgrade.lock"
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with lock_path.open("a") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                r_locked = subprocess.run(
+                    ["sh", str(prod_root / "upgrader" / "hot_deploy.sh"), "rel-locked", str(cand_bin)],
+                    env=base_env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(r_locked.returncode, 0)
+                self.assertFalse((prod_root / "releases" / "rel-locked").exists())
+
+            # 2b. Foreground hot_deploy.sh stages {bin/agy-acp-gateway, manifest.json, release.sh} and runs release.sh
+            r_fg = subprocess.run(
+                ["sh", str(prod_root / "upgrader" / "hot_deploy.sh"), "--foreground", "20261129-fg", str(cand_bin)],
+                env=base_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_fg.returncode, 0, msg=f"stdout={r_fg.stdout}\nstderr={r_fg.stderr}")
+            self.assertIn("staged_dir=", r_fg.stdout)
+            self.assertIn("log_file=", r_fg.stdout)
+            rel_fg = prod_root / "releases" / "20261129-fg"
+            self.assertEqual((rel_fg / "result").read_text().strip(), "DEPLOYED_AND_VERIFIED")
+            prev_img_file = rel_fg / "previous-image.json"
+            self.assertEqual(prev_img_file.stat().st_mode & 0o777, 0o600)
+            prev_img_doc = json.loads(prev_img_file.read_text(encoding="utf-8"))
+            self.assertEqual(prev_img_doc["image_id"], live_image_id)
+            self.assertEqual(prev_img_doc["gateway_sha256"], prev_gw_sha)
+
+            calls = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
+            build_idx = next(i for i, c in enumerate(calls) if c[:1] == ["build"])
+            tag_rollback_idx = next(
+                i for i, c in enumerate(calls)
+                if c == ["image", "tag", live_image_id, "agy-acp-gateway:rollback-20261129-fg"]
+            )
+            tag_prev_sha_idx = next(
+                i for i, c in enumerate(calls)
+                if c == ["image", "tag", live_image_id, f"agy-acp-gateway:prev-gw-{prev_sha12}"]
+            )
+            self.assertLess(tag_rollback_idx, build_idx, "rollback tag must be created BEFORE docker build")
+            self.assertLess(tag_prev_sha_idx, build_idx, "prev-gw-<sha12> tag must be created BEFORE docker build")
+            build_cmd = calls[build_idx]
+            self.assertIn(f"AGY_GW_SHA256={cand_sha}", build_cmd)
+            self.assertIn("AGY_RELEASE_NAME=20261129-fg", build_cmd)
+            self.assertTrue(any(a.startswith("AGY_BUILT_AT=") for a in build_cmd))
+            self.assertIn(["image", "tag", "agy-acp-gateway:gw-20261129-fg", f"agy-acp-gateway:gw-{cand_sha12}"], calls)
+            self.assertIn(["image", "tag", "agy-acp-gateway:gw-20261129-fg", "agy-acp-gateway:local"], calls)
+
+            # 2c. Re-running release.sh when previous-gateway already exists preserves previous-gateway.<sha12>,
+            #     and rollback() restores $prev_image_id directly!
+            rel_rb = prod_root / "releases" / "20261129-rb"
+            (rel_rb / "bin").mkdir(parents=True)
+            (rel_rb / "bin" / "agy-acp-gateway").write_text("candidate-gw-v2-binary")
+            (rel_rb / "manifest.json").write_text(json.dumps({"artifacts": {"gateway": cand_sha}}))
+            (rel_rb / "release.sh").write_text((HERE / "gateway_release.sh").read_text(encoding="utf-8"))
+            (rel_rb / "release.sh").chmod(0o755)
+            (rel_rb / "previous-gateway").write_text("older-anchor-gw")
+            older_sha12 = self.m.sha256(rel_rb / "previous-gateway")[:12]
+
+            docker_log.write_text("", encoding="utf-8")
+            smoke_state["status"] = 500
+            smoke_state["body"] = {"error": "boom"}
+            r_rb = subprocess.run(["sh", str(rel_rb / "release.sh")], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r_rb.returncode, 0)
+            self.assertEqual((rel_rb / "result").read_text().strip(), "ROLLED_BACK")
+            self.assertTrue((rel_rb / f"previous-gateway.{older_sha12}").is_file())
+            self.assertTrue((rel_rb / f"previous-gateway.{cand_sha12}").is_file())
+            rb_calls = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                [c for c in rb_calls if c == ["image", "tag", live_image_id, "agy-acp-gateway:local"]],
+                [["image", "tag", live_image_id, "agy-acp-gateway:local"]],
+            )
+
+            # 2d. Detached hot_deploy.sh returns immediately without hanging pipes and finishes cutover in background
+            smoke_state["status"] = 200
+            smoke_state["body"] = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "OK"}]}
+            r_det = subprocess.run(
+                ["sh", str(prod_root / "upgrader" / "hot_deploy.sh"), "20261129-det", str(cand_bin)],
+                env=base_env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r_det.returncode, 0, msg=f"stdout={r_det.stdout}\nstderr={r_det.stderr}")
+            kv = dict(line.split("=", 1) for line in r_det.stdout.strip().splitlines() if "=" in line)
+            self.assertEqual(kv.get("mode"), "detached")
+            self.assertEqual(kv.get("staged_dir"), str(prod_root / "releases" / "20261129-det"))
+            self.assertTrue(kv.get("log_file", "").endswith("release-20261129-det.log"))
+
+            res_file = prod_root / "releases" / "20261129-det" / "result"
+            for _ in range(50):
+                if res_file.exists():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(res_file.exists(), "detached release.sh did not finish")
+            self.assertEqual(res_file.read_text().strip(), "DEPLOYED_AND_VERIFIED")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 3. bundle.sh + install.sh include and back up hot_deploy.sh
+        bundle_out = self.root / "bundle-with-hot-deploy"
+        r_bun = subprocess.run(["sh", str(HERE / "bundle.sh"), str(bundle_out)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r_bun.returncode, 0, r_bun.stderr)
+        self.assertTrue((bundle_out / "upgrader" / "hot_deploy.sh").is_file())
+        self.assertIn("./upgrader/hot_deploy.sh", (bundle_out / "SHA256SUMS").read_text(encoding="utf-8"))
+
+        install_target = self.root / "install-hot-target"
+        (install_target / "data").mkdir(parents=True)
+        (install_target / "upgrader").mkdir(parents=True)
+        (install_target / "upgrader" / "hot_deploy.sh").write_text("# old-hot-deploy\n", encoding="utf-8")
+        sysd_target = self.root / "sysd-hot"
+        sysd_target.mkdir()
+        r_inst = subprocess.run(
+            ["sh", str(bundle_out / "install.sh")],
+            env=dict(os.environ, AGY_PROD_ROOT=str(install_target), AGY_SYSTEMD_DIR=str(sysd_target), AGY_SKIP_SYSTEMCTL="1"),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+        self.assertTrue((install_target / "upgrader" / "hot_deploy.sh").is_file())
+        bdir = next((install_target / "backups").glob("upgrader-*-*"))
+        self.assertEqual((bdir / "hot_deploy.sh").read_text(encoding="utf-8"), "# old-hot-deploy\n")
 
 
 if __name__ == "__main__":

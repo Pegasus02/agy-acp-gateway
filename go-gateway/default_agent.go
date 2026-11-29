@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -139,6 +140,23 @@ func isAgyVersionAtLeast(ver string, wantMaj, wantMin, wantPat int) bool {
 	return pat >= wantPat
 }
 
+// resolveAgentModeForVersion resolves the effective runtime agent mode ("custom" or "default")
+// from the configured AGY_ACP_AGENT_MODE and a parsed or raw agy semver string.
+// Under "auto", agy <= 1.5.16 uses "custom" (--agent ws-bridge) and agy >= 1.5.17 uses "default" (1x).
+func resolveAgentModeForVersion(configuredMode, ver string) string {
+	switch normalizeAgentModeConfig(configuredMode) {
+	case AgentModeCustom:
+		return AgentModeCustom
+	case AgentModeDefault:
+		return AgentModeDefault
+	default:
+		if isAgyVersionAtLeast(ver, 1, 5, 17) {
+			return AgentModeDefault
+		}
+		return AgentModeCustom
+	}
+}
+
 // resolveEffectiveAgentMode resolves the effective runtime agent mode ("custom" or "default")
 // from the configured AGY_ACP_AGENT_MODE and the target agy binary semver.
 // Under "auto", agy <= 1.5.16 uses "custom" (--agent ws-bridge) and agy >= 1.5.17 uses "default" (1x).
@@ -149,11 +167,7 @@ func resolveEffectiveAgentMode(configuredMode, binPath string) string {
 	case AgentModeDefault:
 		return AgentModeDefault
 	default:
-		ver := detectAgySemver(binPath)
-		if isAgyVersionAtLeast(ver, 1, 5, 17) {
-			return AgentModeDefault
-		}
-		return AgentModeCustom
+		return resolveAgentModeForVersion(configuredMode, detectAgySemver(binPath))
 	}
 }
 
@@ -220,16 +234,29 @@ func isGatewayManagedHooksFile(content []byte) bool {
 func syncDefaultAgentHooksFile(geminiDir string, enabled bool, isMedia bool) error {
 	cleanDir := strings.TrimSpace(geminiDir)
 	if cleanDir == "" || isWindowsCDrivePath(cleanDir) {
+		if enabled {
+			return errors.New("refusing to sync Default Agent hooks.json in empty or restricted geminiDir")
+		}
 		return nil
 	}
-	hooksPath := filepath.Join(cleanDir, "config", "hooks.json")
-	if isWindowsCDrivePath(hooksPath) {
+	configDir := filepath.Join(cleanDir, "config")
+	hooksPath := filepath.Join(configDir, "hooks.json")
+	if isWindowsCDrivePath(configDir) || isWindowsCDrivePath(hooksPath) {
+		if enabled {
+			return errors.New("refusing to sync Default Agent hooks.json in restricted path")
+		}
 		return nil
 	}
 	defaultAgentFSmu.Lock()
 	defer defaultAgentFSmu.Unlock()
 
 	if !enabled {
+		if gfi, gErr := os.Lstat(cleanDir); gErr != nil || gfi.Mode()&os.ModeSymlink != 0 || !gfi.IsDir() {
+			return nil
+		}
+		if cfi, cErr := os.Lstat(configDir); cErr != nil || cfi.Mode()&os.ModeSymlink != 0 || !cfi.IsDir() {
+			return nil
+		}
 		if fi, err := os.Lstat(hooksPath); err == nil && fi.Mode().IsRegular() {
 			if existing, rErr := os.ReadFile(hooksPath); rErr == nil && isGatewayManagedHooksFile(existing) {
 				_ = os.Remove(hooksPath)
@@ -237,54 +264,300 @@ func syncDefaultAgentHooksFile(geminiDir string, enabled bool, isMedia bool) err
 		}
 		return nil
 	}
-	return writeAtomicPrivateFile(hooksPath, buildPreToolUseHooksJSON(isMedia))
+
+	if gfi, gErr := os.Lstat(cleanDir); gErr == nil {
+		if gfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to sync hooks.json: geminiDir is a symlink (%s)", cleanDir)
+		}
+		if !gfi.IsDir() {
+			return fmt.Errorf("refusing to sync hooks.json: geminiDir is not a directory (%s)", cleanDir)
+		}
+	} else if !errors.Is(gErr, os.ErrNotExist) {
+		return gErr
+	}
+
+	if cfi, cErr := os.Lstat(configDir); cErr == nil {
+		if cfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to sync hooks.json: config dir is a symlink (%s)", configDir)
+		}
+		if !cfi.IsDir() {
+			return fmt.Errorf("refusing to sync hooks.json: config path is not a directory (%s)", configDir)
+		}
+	} else if errors.Is(cErr, os.ErrNotExist) {
+		if err := os.MkdirAll(configDir, 0700); err != nil {
+			return err
+		}
+		if gfi, gErr := os.Lstat(cleanDir); gErr != nil || gfi.Mode()&os.ModeSymlink != 0 || !gfi.IsDir() {
+			return fmt.Errorf("refusing to sync hooks.json: geminiDir verification failed (%s)", cleanDir)
+		}
+		if cfi2, cErr2 := os.Lstat(configDir); cErr2 != nil || cfi2.Mode()&os.ModeSymlink != 0 || !cfi2.IsDir() {
+			return fmt.Errorf("refusing to sync hooks.json: config dir verification failed (%s)", configDir)
+		}
+	} else {
+		return cErr
+	}
+
+	if hfi, hErr := os.Lstat(hooksPath); hErr == nil {
+		if hfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to clobber symlinked hooks.json (%s)", hooksPath)
+		}
+		if hfi.IsDir() {
+			return fmt.Errorf("hooks.json path is a directory (%s)", hooksPath)
+		}
+	} else if !errors.Is(hErr, os.ErrNotExist) {
+		return hErr
+	}
+
+	return writeAtomicFileWithPerm(hooksPath, buildPreToolUseHooksJSON(isMedia), 0600, false)
 }
 
 // syncDefaultAgentStrictSettings enforces {"toolPermission":"strict","allowNonWorkspaceAccess":false}
 // in <appDataDir>/settings.json ONLY when appDataDir is a non-symlink regular directory (C2 rule:
 // never mutate a user's symlinked ~/.gemini/antigravity-cli/settings.json on local dev machines).
 func syncDefaultAgentStrictSettings(appDataDir string, enabled bool) {
+	_ = syncDefaultAgentStrictSettingsChecked(appDataDir, enabled)
+}
+
+func syncDefaultAgentStrictSettingsChecked(appDataDir string, enabled bool) error {
 	if !enabled {
-		return
+		return nil
 	}
 	cleanDir := strings.TrimSpace(appDataDir)
 	if cleanDir == "" || isWindowsCDrivePath(cleanDir) {
-		return
+		return errors.New("refusing to sync strict settings.json in empty or restricted appDataDir")
 	}
 	fi, err := os.Lstat(cleanDir)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		// C2 rule: no-op when appDataDir is a symlink.
+		return nil
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("appDataDir is not a directory (%s)", cleanDir)
 	}
 	settingsPath := filepath.Join(cleanDir, "settings.json")
 	if isWindowsCDrivePath(settingsPath) {
-		return
+		return errors.New("refusing to sync strict settings.json in restricted path")
 	}
 	defaultAgentFSmu.Lock()
 	defer defaultAgentFSmu.Unlock()
 
-	if sfi, sErr := os.Lstat(settingsPath); sErr == nil && sfi.Mode()&os.ModeSymlink != 0 {
-		// Never follow or mutate a symlinked settings.json.
-		return
+	sfi, sErr := os.Lstat(settingsPath)
+	if sErr == nil {
+		if sfi.Mode()&os.ModeSymlink != 0 {
+			// C2 rule: never follow or mutate a symlinked settings.json.
+			return nil
+		}
+		if sfi.IsDir() {
+			return fmt.Errorf("settings.json path is a directory (%s)", settingsPath)
+		}
+	} else if !errors.Is(sErr, os.ErrNotExist) {
+		return sErr
 	}
-	obj := make(map[string]any)
-	if existing, rErr := os.ReadFile(settingsPath); rErr == nil && len(bytes.TrimSpace(existing)) > 0 {
-		_ = json.Unmarshal(existing, &obj)
+
+	var obj map[string]any
+	hasBOM := false
+	if sErr == nil {
+		existing, rErr := os.ReadFile(settingsPath)
+		if rErr != nil {
+			return rErr
+		}
+		noBOM := bytes.TrimPrefix(existing, []byte("\xef\xbb\xbf"))
+		hasBOM = len(noBOM) != len(existing)
+		trimmed := bytes.TrimSpace(noBOM)
+		if len(trimmed) > 0 {
+			var decoded any
+			corrupt := !json.Valid(trimmed)
+			if !corrupt {
+				if uErr := unmarshalJSONPreserveNumbers(trimmed, &decoded); uErr != nil {
+					corrupt = true
+				} else if m, ok := decoded.(map[string]any); ok && m != nil {
+					obj = m
+				} else {
+					corrupt = true
+				}
+			}
+			if corrupt {
+				bakPath := settingsPath + ".corrupt.bak"
+				backedUp := false
+				if _, bErr := os.Lstat(bakPath); errors.Is(bErr, os.ErrNotExist) {
+					if wErr := writeAtomicFileWithPerm(bakPath, existing, 0600, false); wErr == nil {
+						backedUp = true
+					}
+				}
+				LogEvent("SETTINGS_JSON_REPAIRED", "Backed up corrupt or non-object settings.json and restored strict Default Agent settings", map[string]any{
+					"path":     settingsPath,
+					"backup":   bakPath,
+					"backedUp": backedUp,
+					"bytes":    len(existing),
+				})
+			}
+		}
 	}
 	if obj == nil {
 		obj = make(map[string]any)
 	}
-	if tp, _ := obj["toolPermission"].(string); tp == "strict" {
-		if anw, ok := obj["allowNonWorkspaceAccess"].(bool); ok && !anw {
-			return
+	if sErr == nil && !hasBOM && (runtime.GOOS == "windows" || sfi.Mode().Perm() == 0600) {
+		if tp, _ := obj["toolPermission"].(string); tp == "strict" {
+			if anw, ok := obj["allowNonWorkspaceAccess"].(bool); ok && !anw {
+				return nil
+			}
 		}
 	}
 	obj["toolPermission"] = "strict"
 	obj["allowNonWorkspaceAccess"] = false
 	out, mErr := json.MarshalIndent(obj, "", "  ")
 	if mErr != nil {
-		return
+		return mErr
 	}
-	_ = writeAtomicPrivateFile(settingsPath, append(out, '\n'))
+	return writeAtomicFileWithPerm(settingsPath, append(out, '\n'), 0600, false)
+}
+
+func hasValidPreToolUseHookRule(doc map[string]any) bool {
+	if doc == nil {
+		return false
+	}
+	hooksMap, ok := doc["hooks"].(map[string]any)
+	if !ok || hooksMap == nil {
+		return false
+	}
+	preList, ok := hooksMap["PreToolUse"].([]any)
+	if !ok || len(preList) == 0 {
+		return false
+	}
+	for _, entry := range preList {
+		em, okM := entry.(map[string]any)
+		if !okM || em == nil {
+			continue
+		}
+		matcher, _ := em["matcher"].(string)
+		if strings.TrimSpace(matcher) == "" {
+			continue
+		}
+		subHooks, okH := em["hooks"].([]any)
+		if !okH || len(subHooks) == 0 {
+			continue
+		}
+		for _, sh := range subHooks {
+			shm, okS := sh.(map[string]any)
+			if !okS || shm == nil {
+				continue
+			}
+			hType, _ := shm["type"].(string)
+			hCmd, _ := shm["command"].(string)
+			if strings.TrimSpace(hType) == "command" && strings.TrimSpace(hCmd) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// verifyDefaultAgentSandboxReady verifies that Default Agent 1x PreToolUse hooks.json and
+// (when non-symlink) strict settings.json are present, regular non-symlink files, and valid
+// before launching `agy acp` without `--agent` (fail-closed sandbox check).
+func verifyDefaultAgentSandboxReady(pureHome string) error {
+	cleanPure := strings.TrimSpace(pureHome)
+	if cleanPure == "" || isWindowsCDrivePath(cleanPure) {
+		return errors.New("Default Agent sandbox verification failed: PureApiHome is empty or restricted")
+	}
+	gfi, gErr := os.Lstat(cleanPure)
+	if gErr != nil {
+		return fmt.Errorf("Default Agent sandbox PureApiHome unreadable (%s): %w", cleanPure, gErr)
+	}
+	if gfi.Mode()&os.ModeSymlink != 0 || !gfi.IsDir() {
+		return fmt.Errorf("Default Agent sandbox PureApiHome must be a non-symlink directory (%s)", cleanPure)
+	}
+
+	configDir := filepath.Join(cleanPure, "config")
+	cfi, cErr := os.Lstat(configDir)
+	if cErr != nil {
+		return fmt.Errorf("Default Agent sandbox config directory missing (%s): %w", configDir, cErr)
+	}
+	if cfi.Mode()&os.ModeSymlink != 0 || !cfi.IsDir() {
+		return fmt.Errorf("Default Agent sandbox config directory must be a non-symlink directory (%s)", configDir)
+	}
+
+	hooksPath := filepath.Join(configDir, "hooks.json")
+	hfi, hErr := os.Lstat(hooksPath)
+	if hErr != nil {
+		return fmt.Errorf("Default Agent PreToolUse hooks.json missing (%s): %w", hooksPath, hErr)
+	}
+	if hfi.Mode()&os.ModeSymlink != 0 || !hfi.Mode().IsRegular() {
+		return fmt.Errorf("Default Agent PreToolUse hooks.json must be a regular non-symlink file (%s)", hooksPath)
+	}
+	hooksBytes, rErr := os.ReadFile(hooksPath)
+	if rErr != nil {
+		return fmt.Errorf("Default Agent PreToolUse hooks.json unreadable (%s): %w", hooksPath, rErr)
+	}
+	if bytes.HasPrefix(hooksBytes, []byte("\xef\xbb\xbf")) {
+		return fmt.Errorf("Default Agent PreToolUse hooks.json must not contain a UTF-8 BOM (%s)", hooksPath)
+	}
+	trimmedHooks := bytes.TrimSpace(hooksBytes)
+	if len(trimmedHooks) == 0 || !json.Valid(trimmedHooks) {
+		return fmt.Errorf("Default Agent PreToolUse hooks.json contains invalid JSON (%s)", hooksPath)
+	}
+	var hooksDecoded any
+	if err := unmarshalJSONPreserveNumbers(trimmedHooks, &hooksDecoded); err != nil {
+		return fmt.Errorf("Default Agent PreToolUse hooks.json parse failed (%s): %w", hooksPath, err)
+	}
+	hooksDoc, okDoc := hooksDecoded.(map[string]any)
+	if !okDoc || !hasValidPreToolUseHookRule(hooksDoc) {
+		return fmt.Errorf("Default Agent PreToolUse hooks.json missing valid PreToolUse command rule (%s)", hooksPath)
+	}
+
+	appDataDir := filepath.Join(cleanPure, DefaultAppDataDirName)
+	afi, aErr := os.Lstat(appDataDir)
+	if aErr != nil {
+		return fmt.Errorf("Default Agent appDataDir missing (%s): %w", appDataDir, aErr)
+	}
+	if afi.Mode()&os.ModeSymlink != 0 {
+		// C2 rule: symlinked appDataDir (local dev AGY_APPDATA_LINK) is intentionally untouched.
+		return nil
+	}
+	if !afi.IsDir() {
+		return fmt.Errorf("Default Agent appDataDir is not a directory (%s)", appDataDir)
+	}
+
+	settingsPath := filepath.Join(appDataDir, "settings.json")
+	sfi, sErr := os.Lstat(settingsPath)
+	if sErr != nil {
+		return fmt.Errorf("Default Agent strict settings.json missing (%s): %w", settingsPath, sErr)
+	}
+	if sfi.Mode()&os.ModeSymlink != 0 {
+		// C2 rule: symlinked settings.json is intentionally untouched.
+		return nil
+	}
+	if !sfi.Mode().IsRegular() {
+		return fmt.Errorf("Default Agent strict settings.json must be a regular file (%s)", settingsPath)
+	}
+	sBytes, srErr := os.ReadFile(settingsPath)
+	if srErr != nil {
+		return fmt.Errorf("Default Agent strict settings.json unreadable (%s): %w", settingsPath, srErr)
+	}
+	if bytes.HasPrefix(sBytes, []byte("\xef\xbb\xbf")) {
+		return fmt.Errorf("Default Agent strict settings.json must not contain a UTF-8 BOM (%s)", settingsPath)
+	}
+	trimmedSettings := bytes.TrimSpace(sBytes)
+	if len(trimmedSettings) == 0 || !json.Valid(trimmedSettings) {
+		return fmt.Errorf("Default Agent strict settings.json contains invalid JSON (%s)", settingsPath)
+	}
+	var sDecoded any
+	if err := unmarshalJSONPreserveNumbers(trimmedSettings, &sDecoded); err != nil {
+		return fmt.Errorf("Default Agent strict settings.json parse failed (%s): %w", settingsPath, err)
+	}
+	sObj, okSObj := sDecoded.(map[string]any)
+	if !okSObj || sObj == nil {
+		return fmt.Errorf("Default Agent strict settings.json must be a JSON object (%s)", settingsPath)
+	}
+	tp, _ := sObj["toolPermission"].(string)
+	anw, hasAnw := sObj["allowNonWorkspaceAccess"].(bool)
+	if tp != "strict" || !hasAnw || anw {
+		return fmt.Errorf("Default Agent strict settings.json missing strict permissions (%s)", settingsPath)
+	}
+	return nil
 }
 
 func collectBuiltinSkillNamesToShadow(geminiDir string) []string {

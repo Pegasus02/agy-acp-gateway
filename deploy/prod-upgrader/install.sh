@@ -27,7 +27,7 @@ umask 077
 mkdir -p "$backup" "$backup/systemd"
 chmod 700 "$backup" "$backup/systemd"
 
-for f in agy_prod_upgrader.py gateway_release.sh scripts tools third_party; do
+for f in agy_prod_upgrader.py gateway_release.sh hot_deploy.sh scripts tools third_party; do
   if [ -e "$dest/$f" ]; then
     cp -a "$dest/$f" "$backup/"
   fi

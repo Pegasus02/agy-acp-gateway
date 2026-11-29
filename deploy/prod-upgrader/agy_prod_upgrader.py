@@ -71,11 +71,11 @@ MAX_STAGE_KEEP = 2
 MAX_AGY_KEEP = 2
 INSTALLED_AGY_DIR_RE = re.compile(r"^\d+\.\d+\.\d+-[0-9a-f]{8}$")
 DEFAULT_VERIFY_DEFER_BACKOFF_SECS = (900, 1800, 3600)
-DEFAULT_BLOCKED_AGY_VERSIONS = {
+ALWAYS_BLOCKED_AGY_VERSIONS = {
     "1.5.17": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
     "1.5.18": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
-    "1.5.19": "agy#1890 (--agent 4x Gemini quota burn), agy#1872 & agy#1916",
 }
+DEFAULT_BLOCKED_AGY_VERSIONS = dict(ALWAYS_BLOCKED_AGY_VERSIONS)
 VALID_ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VALID_PROXY_PRESET_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 EXCLUDED_DOCKER_NETWORKS = {"bridge", "host", "none"}
@@ -277,13 +277,34 @@ def _extract_dir_agy_version(dirname):
 
 
 def allow_blocked_env() -> bool:
-    return os.environ.get("AGY_ALLOW_BLOCKED_VERSIONS", "").strip() == "1"
+    return (
+        os.environ.get("AGY_ALLOW_BLOCKED_VERSIONS", "").strip() == "1"
+        or os.environ.get("AGY_ALLOW_BLOCKED_VERSION", "").strip() == "1"
+    )
+
+
+def _validate_agent_mode_env(raw) -> str:
+    if raw is None:
+        return ""
+    s_raw = str(raw)
+    if "\n" in s_raw or "\r" in s_raw or "\x00" in s_raw:
+        raise ValueError("invalid AGY_ACP_AGENT_MODE")
+    s = s_raw.strip().lower()
+    if not s:
+        return ""
+    if s in ("auto", "default", "custom"):
+        return s
+    if s in ("1x", "native"):
+        return "default"
+    if s in ("ws-bridge", "plugin"):
+        return "custom"
+    return ""
 
 
 def blocked_agy_versions(allow_blocked: bool = False) -> dict[str, str]:
-    """Return {version: reason} for agy releases blocked from auto-staging or applying.
+    """Return {version: reason} for agy releases unconditionally blocked from auto-staging or applying.
 
-    - allow_blocked=True or AGY_ALLOW_BLOCKED_VERSIONS=1: returns {} (manual operator override).
+    - allow_blocked=True or AGY_ALLOW_BLOCKED_VERSIONS=1 / AGY_ALLOW_BLOCKED_VERSION=1: returns {} (manual override).
     - AGY_BLOCKED_VERSIONS unset: returns DEFAULT_BLOCKED_AGY_VERSIONS.
     - AGY_BLOCKED_VERSIONS set to "" or "none" (case-insensitive): returns {} (operator override).
     - Otherwise parses comma-separated "<ver>" or "<ver>:<reason>" entries.
@@ -316,12 +337,34 @@ def blocked_agy_versions(allow_blocked: bool = False) -> dict[str, str]:
     return out
 
 
-def blocked_agy_reason(version, blocked=None):
-    ver = _normalize_agy_version(version)
-    if not ver:
+def blocked_agy_reason(ver, blocked=None, agent_mode_config=None):
+    norm_ver = _normalize_agy_version(ver)
+    if not norm_ver:
         return None
-    table = blocked_agy_versions() if blocked is None else blocked
-    return table.get(ver)
+    if allow_blocked_env():
+        return None
+    if blocked is not None and len(blocked) == 0:
+        return None
+    if os.environ.get("AGY_BLOCKED_VERSIONS") is not None:
+        table = blocked_agy_versions() if blocked is None else blocked
+        return table.get(norm_ver)
+    table = ALWAYS_BLOCKED_AGY_VERSIONS if blocked is None else blocked
+    if norm_ver in table:
+        return table[norm_ver]
+    if norm_ver in ALWAYS_BLOCKED_AGY_VERSIONS:
+        return ALWAYS_BLOCKED_AGY_VERSIONS[norm_ver]
+    sv = semver(norm_ver)
+    if len(sv) >= 3 and sv >= (1, 5, 17):
+        raw_mode = fetch_gateway_agent_mode() if agent_mode_config is None else agent_mode_config
+        mode = str(raw_mode or "").strip().lower()
+        if mode in ("auto", "default"):
+            return None
+        if mode == "custom":
+            return "agy#1890 (--agent 4x Gemini quota burn under AGY_ACP_AGENT_MODE=custom; switch to auto/default or <=1.5.16)"
+        if mode == "legacy_custom":
+            return "agy#1890 (gateway container lacks Default Agent 1x support; upgrade gateway image before agy >= 1.5.17)"
+        return f"agy#1890 (cannot verify gateway agentModeConfig={mode or 'unknown'} from /api/upgrade; fail-closed for agy >= 1.5.17)"
+    return None
 
 
 def current_agy_dir():
@@ -355,7 +398,7 @@ def _candidate_matches_current_agy(cand, cur_vers, cur_dir):
     return True
 
 
-def reconcile_agy_candidate(st, blocked=None, log_changes=True):
+def reconcile_agy_candidate(st, blocked=None, log_changes=True, agent_mode_config=None):
     """Reconcile stored agy candidate against live symlink state and version blocklist.
 
     Returns True when st was modified.
@@ -381,7 +424,10 @@ def reconcile_agy_candidate(st, blocked=None, log_changes=True):
         return True
 
     if state in ("ready", "approved"):
-        reason = blocked_agy_reason(cand_ver, blocked)
+        eff_mode = agent_mode_config
+        if eff_mode is None or str(eff_mode).strip().lower() == "unknown":
+            eff_mode = (st or {}).get("gatewayAgentModeConfig") or "auto"
+        reason = blocked_agy_reason(cand_ver, blocked, agent_mode_config=eff_mode)
         if reason:
             note = f"skipping blocked agy {cand_ver}: {reason}"
             if log_changes:
@@ -398,7 +444,8 @@ def current_state():
     """Return authoritative state refreshed with live symlink current_versions() and reconciled."""
     st = load_state()
     st["current"] = current_versions()
-    reconcile_agy_candidate(st, blocked=blocked_agy_versions(), log_changes=False)
+    eff_mode = st.get("gatewayAgentModeConfig") or "auto"
+    reconcile_agy_candidate(st, blocked=blocked_agy_versions(), log_changes=False, agent_mode_config=eff_mode)
     return st
 
 
@@ -428,6 +475,33 @@ def gateway_key():
     if key:
         _register_secret(key)
     return key
+
+
+def fetch_gateway_agent_mode(timeout=5) -> str:
+    """Query live gateway agentModeConfig from loopback DASH_PORT /api/upgrade (never reads .env)."""
+    try:
+        key = gateway_key()
+        headers = {"x-api-key": key} if key else {}
+        req = urllib.request.Request(f"http://127.0.0.1:{DASH_PORT}/api/upgrade", headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if getattr(r, "status", 200) != 200:
+                return "unknown"
+            doc = json.loads(r.read())
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    if not isinstance(doc, dict):
+        return "unknown"
+    raw = doc.get("agentModeConfig")
+    if not isinstance(raw, str) or not raw.strip():
+        return "legacy_custom"
+    mode = raw.strip().lower()
+    if mode == "auto":
+        return "auto"
+    if mode in ("default", "1x", "native"):
+        return "default"
+    if mode in ("custom", "ws-bridge", "plugin"):
+        return "custom"
+    return "unknown"
 
 
 def http_json(url, body, key, timeout=180, session=None):
@@ -1519,6 +1593,19 @@ def contract_g3(stage, pool_view=None):
     raise RuntimeError("contract failed on all candidates: " + ", ".join(tried))
 
 
+def _detect_candidate_agy_version(agy_binary, stage):
+    for raw in (Path(stage).name, Path(agy_binary).parent.name, Path(agy_binary).name):
+        v = _extract_dir_agy_version(raw)
+        if re.fullmatch(r"\d+\.\d+\.\d+", v):
+            return v
+    r = run([agy_binary, "--version"], timeout=15, check=False)
+    if r.returncode == 0 and (r.stdout or "").strip():
+        m = re.search(r"(\d+\.\d+\.\d+)", r.stdout)
+        if m:
+            return m.group(1)
+    return ""
+
+
 @contextlib.contextmanager
 def test_container(agy_binary, stage, auth=None, data_dir=None):
     """Isolated copy of the production image with the candidate agy, its own /data and the
@@ -1540,6 +1627,15 @@ def test_container(agy_binary, stage, auth=None, data_dir=None):
             raise ValueError("invalid upstream proxy URL")
         upstream_proxy = clean_proxy
         _register_url_secret(upstream_proxy)
+
+    raw_agent_mode = os.environ.get("AGY_ACP_AGENT_MODE")
+    if raw_agent_mode is None or not raw_agent_mode.strip():
+        raw_agent_mode = gateway_env("AGY_ACP_AGENT_MODE")
+    validated_mode = _validate_agent_mode_env(raw_agent_mode)
+    if not validated_mode:
+        fetched_mode = fetch_gateway_agent_mode()
+        if fetched_mode in ("auto", "default", "custom"):
+            validated_mode = fetched_mode
 
     if data_dir is not None:
         data = Path(data_dir)
@@ -1563,6 +1659,8 @@ def test_container(agy_binary, stage, auth=None, data_dir=None):
         _register_secret(key)
         extra_docker_args = []
         env_lines = [f"AGY_API_KEYS={key}"]
+        if validated_mode in ("auto", "default", "custom"):
+            env_lines.append(f"AGY_ACP_AGENT_MODE={validated_mode}")
         if upstream_proxy:
             env_lines.append(f"AGY_UPSTREAM_PROXY={upstream_proxy}")
             net = docker_network_for(upstream_proxy)
@@ -1608,6 +1706,32 @@ def test_container(agy_binary, stage, auth=None, data_dir=None):
                     time.sleep(1)
             else:
                 raise RuntimeError("test container not healthy")
+            cand_ver = _detect_candidate_agy_version(agy_binary, stage)
+            cand_sv = semver(cand_ver)
+            if len(cand_sv) >= 3 and cand_sv >= (1, 5, 17) and validated_mode != "custom":
+                # Verify Default Agent 1x capability inside TEST_CONTAINER on dashboard port :18891
+                # (never GET {base}/api/upgrade on TEST_PORT :18890, which returns HTTP 404).
+                r_cap = run(
+                    [
+                        "docker", "exec", TEST_CONTAINER, "sh", "-c",
+                        '/app/bin/agy-acp-gateway --hook-deny-native >/dev/null && '
+                        'curl -fsS --max-time 5 -H "x-api-key: ${AGY_API_KEYS}" http://127.0.0.1:18891/api/upgrade',
+                    ],
+                    timeout=15,
+                    check=False,
+                )
+                if r_cap.returncode != 0:
+                    raise RuntimeError("test container failed Default Agent 1x capability probe on 127.0.0.1:18891/api/upgrade")
+                try:
+                    cap_doc = json.loads(r_cap.stdout or "{}")
+                except Exception as exc:  # noqa: BLE001
+                    raise RuntimeError("test container returned invalid /api/upgrade JSON") from exc
+                if (
+                    not isinstance(cap_doc, dict)
+                    or cap_doc.get("agentModeConfig") not in ("auto", "default")
+                    or cap_doc.get("agentMode") == "custom"
+                ):
+                    raise RuntimeError("test container image lacks Default Agent 1x capability for agy >= 1.5.17")
             yield base, key
         finally:
             if started_container:
@@ -1826,6 +1950,7 @@ def prune_installed_agy(st, keep=MAX_AGY_KEEP):
 
     keep_n = max(0, int(keep))
     blocked = blocked_agy_versions()
+    prune_mode = (st or {}).get("gatewayAgentModeConfig") or "auto"
     managed_dirs = []
     valid_non_blocked = []
 
@@ -1844,13 +1969,19 @@ def prune_installed_agy(st, keep=MAX_AGY_KEEP):
         ver = _extract_dir_agy_version(d.name)
         bin_path = d / "agy-acp-900k"
         is_valid = (not bin_path.is_symlink()) and bin_path.is_file()
-        if is_valid and not blocked_agy_reason(ver, blocked):
+        if is_valid and not blocked_agy_reason(ver, blocked, agent_mode_config=prune_mode):
             valid_non_blocked.append((mtime, d.name, d))
 
-    # 4. Protect the newest `keep` valid non-blocked <ver>-<sha8> directories by mtime
+    # 4. Protect the newest `keep` valid non-blocked <ver>-<sha8> directories by mtime,
+    #    PLUS the newest valid non-blocked <=1.5.16 directory (Custom-Agent 1x rollback anchor).
     valid_non_blocked.sort(reverse=True)
     for _mtime, name, _d in valid_non_blocked[:keep_n]:
         protected.add(name)
+    for _mtime, name, _d in valid_non_blocked:
+        sv = semver(_extract_dir_agy_version(name))
+        if len(sv) >= 3 and sv <= (1, 5, 16):
+            protected.add(name)
+            break
 
     removed = []
     for d in sorted(managed_dirs, key=lambda p: p.name):
@@ -1921,8 +2052,12 @@ def _rollback_agy_candidate(cand, reason):
 def cmd_check(args):
     st = load_state()
     allow_blocked = bool(getattr(args, "allow_blocked", False))
+    live_mode = fetch_gateway_agent_mode()
+    if live_mode != "unknown":
+        st["gatewayAgentModeConfig"] = live_mode
+    reconcile_mode = live_mode if live_mode != "unknown" else (st.get("gatewayAgentModeConfig") or "auto")
     blocked = blocked_agy_versions(allow_blocked=allow_blocked)
-    if reconcile_agy_candidate(st, blocked=blocked, log_changes=True):
+    if reconcile_agy_candidate(st, blocked=blocked, log_changes=True, agent_mode_config=reconcile_mode):
         save_state(st)
         prune_candidates(st)
     cand = st.get("candidate")
@@ -1961,7 +2096,7 @@ def cmd_check(args):
         return 0
     rel = latest_release()
     tag = _normalize_agy_version(rel["tag_name"])
-    blocked_reason = blocked_agy_reason(tag, blocked)
+    blocked_reason = blocked_agy_reason(tag, blocked, agent_mode_config=live_mode)
     if blocked_reason:
         note = f"skipping blocked agy {tag}: {blocked_reason}"
         log(note)
@@ -1970,7 +2105,7 @@ def cmd_check(args):
             cand
             and cand.get("kind") == "agy"
             and cand.get("state") != "applied"
-            and blocked_agy_reason(cand.get("version"), blocked)
+            and blocked_agy_reason(cand.get("version"), blocked, agent_mode_config=reconcile_mode)
         ):
             st["candidate"] = None
             st["gates"] = []
@@ -2122,8 +2257,15 @@ def engine_info(key):
         return {}
 
 
-def apply_agy(st, cand, allow_blocked=False):
-    blocked_reason = blocked_agy_reason(cand.get("version"), blocked=blocked_agy_versions(allow_blocked=allow_blocked))
+def apply_agy(st, cand, allow_blocked=False, agent_mode_config=None):
+    live_mode = fetch_gateway_agent_mode() if agent_mode_config is None else agent_mode_config
+    if isinstance(st, dict) and live_mode != "unknown":
+        st["gatewayAgentModeConfig"] = live_mode
+    blocked_reason = blocked_agy_reason(
+        cand.get("version"),
+        blocked=blocked_agy_versions(allow_blocked=allow_blocked),
+        agent_mode_config=live_mode,
+    )
     if blocked_reason:
         ver = _normalize_agy_version(cand.get("version"))
         raise RuntimeError(
@@ -2283,8 +2425,16 @@ def cmd_apply(args):
     if not approval:
         return 0
     allow_blocked = bool(getattr(args, "allow_blocked", False))
+    live_mode = None
     if cand.get("kind") == "agy":
-        blocked_reason = blocked_agy_reason(cand.get("version"), blocked=blocked_agy_versions(allow_blocked=allow_blocked))
+        live_mode = fetch_gateway_agent_mode()
+        if live_mode != "unknown":
+            st["gatewayAgentModeConfig"] = live_mode
+        blocked_reason = blocked_agy_reason(
+            cand.get("version"),
+            blocked=blocked_agy_versions(allow_blocked=allow_blocked),
+            agent_mode_config=live_mode,
+        )
         if blocked_reason:
             ver = _normalize_agy_version(cand.get("version"))
             msg = (
@@ -2304,7 +2454,13 @@ def cmd_apply(args):
     cand["approvedAt"] = approval.get("approvedAt")
     save_state(st)
     try:
-        ok = apply_agy(st, cand, allow_blocked=allow_blocked) if cand["kind"] == "agy" else apply_gateway(st, cand)
+        if cand["kind"] == "agy":
+            try:
+                ok = apply_agy(st, cand, allow_blocked=allow_blocked, agent_mode_config=live_mode)
+            except TypeError:
+                ok = apply_agy(st, cand, allow_blocked=allow_blocked) if allow_blocked else apply_agy(st, cand)
+        else:
+            ok = apply_gateway(st, cand)
     except Exception as exc:  # noqa: BLE001
         if cand.get("kind") == "agy" and cand.get("installed"):
             _rollback_agy_candidate(cand, f"{type(exc).__name__}: {str(exc)[:180]}")
@@ -2338,6 +2494,13 @@ def list_installed_agy_versions():
         return []
     cur = current_agy_dir()
     cur_name = cur.name if cur is not None else ""
+    mode = fetch_gateway_agent_mode()
+    if mode == "unknown":
+        with contextlib.suppress(Exception):
+            persisted = str(load_state().get("gatewayAgentModeConfig") or "").strip().lower()
+            if persisted:
+                mode = persisted
+    blocked_table = blocked_agy_versions()
     out = []
     for ent in sorted(AGY_DIR.iterdir(), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
         if ent.is_symlink() or not ent.is_dir() or not INSTALLED_AGY_DIR_RE.fullmatch(ent.name):
@@ -2346,7 +2509,7 @@ def list_installed_agy_versions():
         if not bin_path.is_file() or bin_path.is_symlink():
             continue
         ver = _extract_dir_agy_version(ent.name)
-        reason = blocked_agy_reason(ver)
+        reason = blocked_agy_reason(ver, blocked=blocked_table, agent_mode_config=mode)
         out.append({
             "dir": ent.name,
             "version": ver,
@@ -2373,7 +2536,12 @@ def cmd_switch(args):
     if not chosen:
         avail = ", ".join(f"{x['version']} ({x['dir']})" for x in installed) or "none"
         raise RuntimeError(f"installed agy version {target!r} not found under {AGY_DIR}; available: {avail}")
-    blocked_reason = blocked_agy_reason(chosen["version"], blocked=blocked_agy_versions(allow_blocked=allow_blocked))
+    live_mode = fetch_gateway_agent_mode()
+    blocked_reason = blocked_agy_reason(
+        chosen["version"],
+        blocked=blocked_agy_versions(allow_blocked=allow_blocked),
+        agent_mode_config=live_mode,
+    )
     if blocked_reason:
         raise RuntimeError(
             f"refusing to switch to blocked agy {chosen['version']}: {blocked_reason} "
@@ -2382,7 +2550,10 @@ def cmd_switch(args):
     dest = AGY_DIR / chosen["dir"]
     switch_current(dest)
     st = load_state()
-    reconcile_agy_candidate(st, blocked=blocked_agy_versions(allow_blocked=allow_blocked), log_changes=True)
+    if live_mode != "unknown":
+        st["gatewayAgentModeConfig"] = live_mode
+    reconcile_mode = live_mode if live_mode != "unknown" else (st.get("gatewayAgentModeConfig") or "auto")
+    reconcile_agy_candidate(st, blocked=blocked_agy_versions(allow_blocked=allow_blocked), log_changes=True, agent_mode_config=reconcile_mode)
     st["lastCheckNote"] = f"manually switched agy symlink to {chosen['dir']}"
     save_state(st)
     log(f"manually switched data/agy/current -> {chosen['dir']} (gateway will hot-swap when idle)")

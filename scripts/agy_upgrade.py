@@ -24,11 +24,11 @@ SCHEMA = 2
 FILES = {"upstream": "agy-acp-900k", "gateway": "agy-acp-gateway"}
 # Must match agy_upgrade_e2e.FAKE_SCENARIOS; a fake gate without them is a plain-text smoke only.
 FAKE_E2E_SCENARIOS = ("text", "tool_roundtrip", "model_switch", "protocols", "thinking_tiers")
-DEFAULT_BLOCKED_AGY_VERSIONS = {
+ALWAYS_BLOCKED_AGY_VERSIONS = {
     "1.5.17": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
     "1.5.18": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
-    "1.5.19": "agy#1890 (--agent 4x Gemini quota burn), agy#1872 & agy#1916",
 }
+DEFAULT_BLOCKED_AGY_VERSIONS = dict(ALWAYS_BLOCKED_AGY_VERSIONS)
 
 
 def normalize_agy_version(raw):
@@ -40,8 +40,23 @@ def normalize_agy_version(raw):
     return m.group(1) if m else first
 
 
+def normalize_agent_mode_config(raw=None):
+    val = os.environ.get("AGY_ACP_AGENT_MODE", "auto") if raw is None else raw
+    s = str(val or "").strip().lower()
+    if s in ("custom", "ws-bridge", "plugin"):
+        return "custom"
+    if s in ("default", "1x", "native"):
+        return "default"
+    return "auto"
+
+
+def _semver_tuple(ver):
+    nums = re.findall(r"\d+", str(ver or ""))
+    return tuple(int(x) for x in nums[:3]) if len(nums) >= 3 else ()
+
+
 def blocked_agy_versions():
-    """Return {version: reason} for agy releases blocked from local download/build/install.
+    """Return {version: reason} for agy releases unconditionally blocked from local download/build/install.
 
     - AGY_BLOCKED_VERSIONS unset: returns DEFAULT_BLOCKED_AGY_VERSIONS.
     - AGY_BLOCKED_VERSIONS set to "" or "none" (case-insensitive): returns {} (operator override).
@@ -73,27 +88,44 @@ def blocked_agy_versions():
     return out
 
 
-def blocked_agy_reason(ver, blocked=None):
+def blocked_agy_reason(ver, blocked=None, agent_mode_config=None):
     norm = normalize_agy_version(ver)
     if not norm:
         return None
-    table = blocked_agy_versions() if blocked is None else blocked
-    return table.get(norm)
+    if blocked is not None and len(blocked) == 0:
+        return None
+    if os.environ.get("AGY_BLOCKED_VERSIONS") is not None:
+        table = blocked_agy_versions() if blocked is None else blocked
+        return table.get(norm)
+    table = ALWAYS_BLOCKED_AGY_VERSIONS if blocked is None else blocked
+    if norm in table:
+        return table[norm]
+    if norm in ALWAYS_BLOCKED_AGY_VERSIONS:
+        return ALWAYS_BLOCKED_AGY_VERSIONS[norm]
+    sv = _semver_tuple(norm)
+    if sv and sv >= (1, 5, 17):
+        mode = normalize_agent_mode_config(agent_mode_config)
+        if mode == "custom":
+            return "agy#1890 (--agent 4x Gemini quota burn under AGY_ACP_AGENT_MODE=custom; switch to auto/default or <=1.5.16)"
+    return None
 
 
 def allow_blocked_env():
-    return os.environ.get("AGY_ALLOW_BLOCKED_VERSION", "").strip() == "1"
+    return (
+        os.environ.get("AGY_ALLOW_BLOCKED_VERSION", "").strip() == "1"
+        or os.environ.get("AGY_ALLOW_BLOCKED_VERSIONS", "").strip() == "1"
+    )
 
 
-def ensure_version_not_blocked(ver, *, allow_blocked=False, context="agy"):
+def ensure_version_not_blocked(ver, *, allow_blocked=False, context="agy", agent_mode_config=None):
     if allow_blocked or allow_blocked_env():
         return None
     norm = normalize_agy_version(ver)
-    reason = blocked_agy_reason(norm)
+    reason = blocked_agy_reason(norm, agent_mode_config=agent_mode_config)
     if reason:
         raise ValueError(
             f"{context} version {norm} is blocked: {reason} "
-            "(override with --allow-blocked, AGY_ALLOW_BLOCKED_VERSION=1, or AGY_BLOCKED_VERSIONS=none)"
+            "(override with --allow-blocked, AGY_ALLOW_BLOCKED_VERSION=1, AGY_ALLOW_BLOCKED_VERSIONS=1, or AGY_BLOCKED_VERSIONS=none)"
         )
     return None
 
@@ -278,6 +310,7 @@ def instance_env(stage, mode, binary, port=18892):
                 "AGY_STATE_DB": str(run_dir/"gateway.db"), "AGY_TOS_TRIPPED_FILE": str(run_dir/"tos-tripped"),
                 "AGY_APPDATA_LINK": "", "AGY_GW_TMPLOG": "", "AGY_ACP_RECORD": "",
                 "AGY_API_KEYS": "", "AGY_API_KEYS_FILE": "", "AGY_MAX_LIVE_WORKERS": "2",
+                "AGY_ACP_AGENT_MODE": normalize_agent_mode_config(),
                 "AGY_DEFAULT_CWD": str(run_dir/"workspace"), "AGY_UPSTREAM_PROXY": ""})
     (run_dir/"workspace").mkdir(exist_ok=True)
     return env
@@ -576,10 +609,11 @@ def main():
     ap.add_argument("--port", type=int, default=18892)
     args = ap.parse_args()
     if args.status:
+        agent_mode = normalize_agent_mode_config()
         for label, p in [("global", args.official), ("gateway-upstream", ROOT/"bin/agy-acp-900k")]:
             ver = version(p)
-            reason = blocked_agy_reason(ver)
-            info = {"component": label, "version": ver, "sha256": sha(p), "blocked": bool(reason)}
+            reason = blocked_agy_reason(ver, agent_mode_config=agent_mode)
+            info = {"component": label, "version": ver, "sha256": sha(p), "agent_mode": agent_mode, "blocked": bool(reason)}
             if reason:
                 info["blocked_reason"] = reason
             print(json.dumps(info))

@@ -154,16 +154,26 @@ func TestV24_P0AutoUpdateTrueAndEnvSanitization(t *testing.T) {
 		t.Fatalf("buildAccountSubprocessEnv AGY_CLI_DISABLE_AUTO_UPDATE = %q, want \"true\"", got)
 	}
 
-	// Verify 1.5.19 is blocked by default and unblocked when AGY_BLOCKED_VERSIONS=none.
-	if reason := blockedAgyVersionReason("1.5.19"); reason == "" || !strings.Contains(reason, "1890") {
-		t.Fatalf("expected 1.5.19 to be blocked by default, got %q", reason)
+	// Verify 1.5.17/1.5.18 remain always blocked, 1.5.19+ is unblocked in default mode,
+	// 1.5.19+/1.5.20 in custom mode is blocked (#1890), and AGY_BLOCKED_VERSIONS=none unblocks all.
+	if reason := blockedAgyVersionReason("1.5.18"); reason == "" || !strings.Contains(reason, "1890") || !strings.Contains(reason, "1872") {
+		t.Fatalf("expected 1.5.18 to be always blocked with #1890 & #1872, got %q", reason)
+	}
+	if reason := blockedAgyVersionReason("1.5.19"); reason != "" {
+		t.Fatalf("expected 1.5.19 in default mode (auto) not to be blocked, got %q", reason)
+	}
+	if reason := blockedAgyVersionReasonForMode("1.5.20", AgentModeCustom); reason == "" || !strings.Contains(reason, "1890") {
+		t.Fatalf("expected 1.5.20 in custom mode to be blocked for #1890, got %q", reason)
 	}
 	if reason := blockedAgyVersionReason("1.5.16"); reason != "" {
 		t.Fatalf("expected 1.5.16 not to be blocked, got %q", reason)
 	}
 	t.Setenv("AGY_BLOCKED_VERSIONS", "none")
-	if reason := blockedAgyVersionReason("1.5.19"); reason != "" {
-		t.Fatalf("expected AGY_BLOCKED_VERSIONS=none to unblock 1.5.19, got %q", reason)
+	if reason := blockedAgyVersionReason("1.5.18"); reason != "" {
+		t.Fatalf("expected AGY_BLOCKED_VERSIONS=none to unblock 1.5.18, got %q", reason)
+	}
+	if reason := blockedAgyVersionReasonForMode("1.5.20", AgentModeCustom); reason != "" {
+		t.Fatalf("expected AGY_BLOCKED_VERSIONS=none to unblock custom mode 1.5.20, got %q", reason)
 	}
 }
 
@@ -616,5 +626,278 @@ func TestV24_MediaRelayHookDeniedSelfHealAndEngineArgs(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(PureApiHome, MediaRelayHomeSubdir, "config", "hooks.json")); !os.IsNotExist(err) {
 		t.Fatalf("expected media hooks.json removed after switching back to 1.5.16 custom mode")
+	}
+}
+
+func TestV24_AtomicWriterSymlinkGuardsSettingsRepairAndFailClosedSandbox(t *testing.T) {
+	prevDB := GatewayStateDB
+	t.Cleanup(func() {
+		GlobalEngine.StopEngine()
+		initConfig()
+		InitGlobalStore(prevDB)
+	})
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "gateway.log")
+	t.Setenv("AGY_GW_LOG", logPath)
+	t.Setenv("AGY_STATE_DB", filepath.Join(tmp, "state.db"))
+	initConfig()
+
+	// 1. resolveAgentModeForVersion matrix
+	for _, tc := range []struct {
+		cfg  string
+		ver  string
+		want string
+	}{
+		{"auto", "1.5.16", AgentModeCustom},
+		{"auto", "1.5.17", AgentModeDefault},
+		{"auto", "1.5.19", AgentModeDefault},
+		{"auto", "1.5.20", AgentModeDefault},
+		{"auto", "", AgentModeCustom},
+		{"custom", "1.5.19", AgentModeCustom},
+		{"default", "1.5.16", AgentModeDefault},
+	} {
+		if got := resolveAgentModeForVersion(tc.cfg, tc.ver); got != tc.want {
+			t.Fatalf("resolveAgentModeForVersion(%q, %q) = %q, want %q", tc.cfg, tc.ver, got, tc.want)
+		}
+	}
+
+	// 2. writeAtomicFileWithPerm: regular 0600, rejects symlink when !allowReplaceSymlink, replaces when allowed
+	targetFile := filepath.Join(tmp, "real-target.json")
+	if err := os.WriteFile(targetFile, []byte(`{"untouched":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	symFile := filepath.Join(tmp, "sym-file.json")
+	if err := os.Symlink(targetFile, symFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomicFileWithPerm(symFile, []byte(`{"clobbered":true}`), 0600, false); err == nil {
+		t.Fatal("expected writeAtomicFileWithPerm(..., false) to reject symlink")
+	}
+	if b, _ := os.ReadFile(targetFile); string(b) != `{"untouched":true}` {
+		t.Fatalf("symlink target modified despite allowReplaceSymlink=false: %s", string(b))
+	}
+	if err := writeAtomicFileWithPerm(symFile, []byte(`{"replaced":true}`), 0600, true); err != nil {
+		t.Fatalf("expected writeAtomicFileWithPerm(..., true) to replace symlink: %v", err)
+	}
+	if fi, err := os.Lstat(symFile); err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
+		t.Fatalf("expected regular 0600 file after replacing symlink, got fi=%v err=%v", fi, err)
+	}
+	if b, _ := os.ReadFile(targetFile); string(b) != `{"untouched":true}` {
+		t.Fatalf("symlink target modified when replacing symlink: %s", string(b))
+	}
+
+	// 3. AccountManager.saveToDiskLocked refuses to clobber symlinked accounts.json
+	symAccPath := filepath.Join(tmp, "sym-accounts.json")
+	if err := os.Symlink(targetFile, symAccPath); err != nil {
+		t.Fatal(err)
+	}
+	amSym := &AccountManager{filePath: symAccPath, baseDataDir: tmp}
+	if err := amSym.saveToDiskLocked(); err == nil {
+		t.Fatal("expected saveToDiskLocked to reject symlinked accounts.json")
+	}
+
+	// 4. syncDefaultAgentHooksFile symlink guards on geminiDir, config, and hooks.json
+	symGem := filepath.Join(tmp, "sym-gemini")
+	realGemTarget := filepath.Join(tmp, "real-gem-target")
+	_ = os.MkdirAll(realGemTarget, 0700)
+	_ = os.Symlink(realGemTarget, symGem)
+	if err := syncDefaultAgentHooksFile(symGem, true, false); err == nil {
+		t.Fatal("expected error when geminiDir is a symlink")
+	}
+
+	gem2 := filepath.Join(tmp, "gem-sym-config")
+	_ = os.MkdirAll(gem2, 0700)
+	_ = os.Symlink(realGemTarget, filepath.Join(gem2, "config"))
+	if err := syncDefaultAgentHooksFile(gem2, true, false); err == nil {
+		t.Fatal("expected error when config dir is a symlink")
+	}
+
+	gem3 := filepath.Join(tmp, "gem-sym-hooks")
+	_ = os.MkdirAll(filepath.Join(gem3, "config"), 0700)
+	_ = os.Symlink(targetFile, filepath.Join(gem3, "config", "hooks.json"))
+	if err := syncDefaultAgentHooksFile(gem3, true, false); err == nil {
+		t.Fatal("expected error when hooks.json is a symlink")
+	}
+	if err := syncDefaultAgentHooksFile(gem3, false, false); err != nil {
+		t.Fatalf("syncDefaultAgentHooksFile(false) on symlink hooks.json returned err: %v", err)
+	}
+	if fi, err := os.Lstat(filepath.Join(gem3, "config", "hooks.json")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("syncDefaultAgentHooksFile(false) must leave user symlink hooks.json intact")
+	}
+
+	// 5. syncDefaultAgentStrictSettingsChecked: UTF-8 BOM + >53-bit preservation + corrupt backup once
+	appDir := filepath.Join(tmp, "strict-app")
+	_ = os.MkdirAll(appDir, 0700)
+	settingsPath := filepath.Join(appDir, "settings.json")
+	bomWithBigInt := "\xef\xbb\xbf{\"projectNumber\":9007199254740993,\"toolPermission\":\"auto\"}\n"
+	if err := os.WriteFile(settingsPath, []byte(bomWithBigInt), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncDefaultAgentStrictSettingsChecked(appDir, true); err != nil {
+		t.Fatalf("syncDefaultAgentStrictSettingsChecked(BOM+bigint): %v", err)
+	}
+	repaired1, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(string(repaired1), "\xef\xbb\xbf") {
+		t.Fatal("expected UTF-8 BOM stripped from settings.json")
+	}
+	if !strings.Contains(string(repaired1), "9007199254740993") || !strings.Contains(string(repaired1), `"toolPermission": "strict"`) {
+		t.Fatalf("expected >53-bit number preserved and strict settings written, got:\n%s", string(repaired1))
+	}
+
+	// Corrupt settings.json -> backed up once to settings.json.corrupt.bak + SETTINGS_JSON_REPAIRED logged
+	if err := os.WriteFile(settingsPath, []byte("{corrupt-first"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncDefaultAgentStrictSettingsChecked(appDir, true); err != nil {
+		t.Fatalf("syncDefaultAgentStrictSettingsChecked(corrupt-1): %v", err)
+	}
+	bakBytes, err := os.ReadFile(settingsPath + ".corrupt.bak")
+	if err != nil || string(bakBytes) != "{corrupt-first" {
+		t.Fatalf("expected settings.json.corrupt.bak == '{corrupt-first', got %q (err=%v)", string(bakBytes), err)
+	}
+	// Second non-object corruption must NOT overwrite the first .corrupt.bak
+	if err := os.WriteFile(settingsPath, []byte(`["non-object-array"]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncDefaultAgentStrictSettingsChecked(appDir, true); err != nil {
+		t.Fatalf("syncDefaultAgentStrictSettingsChecked(corrupt-2): %v", err)
+	}
+	bakBytesAfter, _ := os.ReadFile(settingsPath + ".corrupt.bak")
+	if string(bakBytesAfter) != "{corrupt-first" {
+		t.Fatalf("expected .corrupt.bak backed up once without overwrite, got %q", string(bakBytesAfter))
+	}
+	gwLogBytes, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(gwLogBytes), "SETTINGS_JSON_REPAIRED") {
+		t.Fatalf("expected SETTINGS_JSON_REPAIRED event in gateway.log, got %s", string(gwLogBytes))
+	}
+
+	// 6. Fail-closed SharedAcpEngine.EnsureStarted when Default Agent sandbox verification fails
+	unhookedPure := filepath.Join(tmp, "unhooked-pure")
+	_ = os.MkdirAll(filepath.Join(unhookedPure, "config"), 0700)
+	_ = os.MkdirAll(filepath.Join(unhookedPure, DefaultAppDataDirName), 0700)
+	// Plant a symlink at hooks.json so syncDefaultAgentHooksFile refuses to clobber and verifyDefaultAgentSandboxReady fails closed
+	_ = os.Symlink(targetFile, filepath.Join(unhookedPure, "config", "hooks.json"))
+
+	argsLog := filepath.Join(tmp, "should_never_start.jsonl")
+	t.Setenv("AGY_PURE_API_HOME", unhookedPure)
+	t.Setenv("AGY_ACP_BIN", fakeAcpBin)
+	t.Setenv("AGY_ACP_AGENT_MODE", "default")
+	t.Setenv("FAKE_ACP_VERSION", "1.5.19")
+	t.Setenv("FAKE_ACP_ARGS_LOG", argsLog)
+	initConfig()
+
+	if vErr := verifyDefaultAgentSandboxReady(unhookedPure); vErr == nil {
+		t.Fatal("expected verifyDefaultAgentSandboxReady to fail when hooks.json is a symlink")
+	}
+	eng := newSharedAcpEngine()
+	defer eng.StopEngine()
+	if sErr := eng.EnsureStarted(); sErr == nil {
+		t.Fatal("expected EnsureStarted to fail closed when Default Agent hooks.json is a symlink")
+	}
+	if _, statErr := os.Stat(argsLog); !os.IsNotExist(statErr) {
+		t.Fatal("CRITICAL: agy acp was launched despite failed Default Agent sandbox verification!")
+	}
+}
+
+func TestV24_ImportOAuthTokenValidationSymlinkGuardAndRollback(t *testing.T) {
+	prevDB := GatewayStateDB
+	t.Cleanup(func() {
+		initConfig()
+		InitGlobalStore(prevDB)
+	})
+	tmp := t.TempDir()
+	t.Setenv("AGY_PURE_API_HOME", filepath.Join(tmp, "pure"))
+	t.Setenv("AGY_STATE_DB", filepath.Join(tmp, "state.db"))
+	t.Setenv("AGY_ACCOUNTS_FILE", filepath.Join(tmp, "accounts.json"))
+	t.Setenv("AGY_ACP_BIN", filepath.Join(tmp, "nonexistent-agy-bin"))
+	initConfig()
+
+	am := NewAccountManager()
+	_, err := am.UpsertAccount(AccountProfile{
+		ID:      "oauth-test",
+		Label:   "OAuth Test",
+		Enabled: false,
+	})
+	if err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+
+	// 1. Reject malformed / empty / non-object / missing-token inputs WITHOUT leaking secret bytes in errors
+	secretProbe := "ya29.SUPER_SECRET_RAW_LEAK_CANARY_998877"
+	invalidInputs := []string{
+		"",
+		"   ",
+		"not-json-" + secretProbe,
+		`["` + secretProbe + `"]`,
+		`{"unrelated":"` + secretProbe + `"}`,
+		`{"access_token":"   "}`,
+		`{"token":{"access_token":""}}`,
+		`{"access_token":"` + secretProbe + `"} trailing-junk`,
+	}
+	for i, bad := range invalidInputs {
+		_, _, impErr := am.ImportOAuthToken("oauth-test", bad)
+		if impErr == nil {
+			t.Fatalf("case %d: expected ImportOAuthToken to reject invalid input", i)
+		}
+		if strings.Contains(impErr.Error(), secretProbe) || strings.Contains(impErr.Error(), "ya29.") {
+			t.Fatalf("case %d: ImportOAuthToken leaked token bytes in error: %v", i, impErr)
+		}
+	}
+	if am.HasOAuthToken("oauth-test") {
+		t.Fatal("HasOAuthToken must remain false after rejected imports")
+	}
+
+	// 2. Accept UTF-8 BOM + official nested {"token":{"access_token":...}} with >53-bit expiry
+	officialTok := "\xef\xbb\xbf  {\"token\":{\"access_token\":\"ya29.valid_official_token_123456\",\"refresh_token\":\"1//valid_ref\",\"expiry_unix\":9007199254740993}}  \n"
+	if _, _, err := am.ImportOAuthToken("oauth-test", officialTok); err != nil {
+		t.Fatalf("expected official nested token JSON to succeed: %v", err)
+	}
+	if !am.HasOAuthToken("oauth-test") {
+		t.Fatal("expected HasOAuthToken=true after valid import")
+	}
+	tokPath := am.AccountTokenPath("oauth-test")
+	saved1, err := os.ReadFile(tokPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(string(saved1), "\xef\xbb\xbf") || !strings.Contains(string(saved1), "9007199254740993") {
+		t.Fatalf("expected BOM stripped and >53-bit integer preserved, got %q", string(saved1))
+	}
+	if _, bErr := os.Stat(tokPath + ".oauth-bak"); !os.IsNotExist(bErr) {
+		t.Fatal("expected .oauth-bak removed after successful import")
+	}
+
+	// 3. Accept flat OAuth JSON (dashboard_federation_test.go compatibility) and preserve previous token on invalid re-import
+	if _, _, err := am.ImportOAuthToken("oauth-test", `{bad-reimport}`); err == nil {
+		t.Fatal("expected invalid re-import to fail")
+	}
+	afterBad, _ := os.ReadFile(tokPath)
+	if string(afterBad) != string(saved1) {
+		t.Fatal("existing token file must remain untouched when pre-stop JSON validation fails")
+	}
+	flatTok := `{"access_token":"ya29.flat_token_value_1234567890"}`
+	if _, _, err := am.ImportOAuthToken("oauth-test", flatTok); err != nil {
+		t.Fatalf("expected flat OAuth JSON to succeed: %v", err)
+	}
+	if _, bErr := os.Stat(tokPath + ".oauth-bak"); !os.IsNotExist(bErr) {
+		t.Fatal("expected .oauth-bak cleaned up after second valid import")
+	}
+
+	// 4. C2 symlink guard: symlinked tokPath must be rejected without clobbering target
+	_ = os.Remove(tokPath)
+	extTarget := filepath.Join(tmp, "external-user-token")
+	_ = os.WriteFile(extTarget, []byte(`{"access_token":"ya29.do_not_touch_user_token"}`), 0600)
+	if err := os.Symlink(extTarget, tokPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := am.ImportOAuthToken("oauth-test", `{"access_token":"ya29.attacker_overwrite_attempt"}`); err == nil {
+		t.Fatal("expected ImportOAuthToken to reject symlinked tokPath")
+	}
+	afterExt, _ := os.ReadFile(extTarget)
+	if !strings.Contains(string(afterExt), "do_not_touch_user_token") {
+		t.Fatalf("C2 VIOLATION: symlinked tokPath target was overwritten: %s", string(afterExt))
 	}
 }

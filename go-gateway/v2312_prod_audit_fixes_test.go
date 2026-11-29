@@ -494,10 +494,12 @@ func TestCleanupExpiredConversationsBrainAndAcpLogs(t *testing.T) {
 	oldFrontLog := filepath.Join(logDir, "acp-front-20261110_010203-1234.log")
 	freshWorkerLog := filepath.Join(logDir, "acp-worker-20261125_010203-9999.log")
 	cliLog := filepath.Join(logDir, "cli-20261110_010203.log")
-	for _, p := range []string{oldWorkerLog, oldFrontLog, cliLog} {
+	activeCliTarget := filepath.Join(logDir, "cli-20261109_010203.log")
+	for _, p := range []string{oldWorkerLog, oldFrontLog, cliLog, activeCliTarget} {
 		_ = os.WriteFile(p, []byte("log"), 0o600)
 		_ = os.Chtimes(p, oldTime, oldTime)
 	}
+	_ = os.Symlink(filepath.Join("log", filepath.Base(activeCliTarget)), filepath.Join(appRoot, "cli.log"))
 	_ = os.WriteFile(freshWorkerLog, []byte("live"), 0o600)
 	_ = os.Chtimes(freshWorkerLog, freshTime, freshTime)
 
@@ -525,14 +527,49 @@ func TestCleanupExpiredConversationsBrainAndAcpLogs(t *testing.T) {
 	}
 
 	cleanedLogs := gs.CleanupExpiredAcpLogs(now)
-	if cleanedLogs != 2 {
-		t.Fatalf("expected 2 expired acp logs cleaned, got %d", cleanedLogs)
+	if cleanedLogs != 3 {
+		t.Fatalf("expected 3 expired logs cleaned in dedicated sandbox (worker+front+cli), got %d", cleanedLogs)
 	}
 	if _, err := os.Stat(freshWorkerLog); err != nil {
 		t.Fatalf("fresh active acp-worker log must be preserved: %v", err)
 	}
-	if _, err := os.Stat(cliLog); err != nil {
-		t.Fatalf("non-matching cli log must be preserved: %v", err)
+	if _, err := os.Stat(cliLog); !os.IsNotExist(err) {
+		t.Fatalf("expired dedicated-sandbox cli-*.log must be deleted, err=%v", err)
+	}
+	if _, err := os.Stat(activeCliTarget); err != nil {
+		t.Fatalf("active cli.log symlink target must be preserved: %v", err)
+	}
+
+	// Symlinked dev host (AGY_APPDATA_LINK): cli-*.log MUST be preserved while acp-worker-*.log is cleaned.
+	hostCliRoot := filepath.Join(tmp, "dev-host-cli")
+	hostLogDir := filepath.Join(hostCliRoot, "log")
+	if err := os.MkdirAll(hostLogDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symPureHome := filepath.Join(tmp, "sym-pure-home")
+	if err := os.MkdirAll(symPureHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hostCliRoot, filepath.Join(symPureHome, "antigravity-cli")); err != nil {
+		t.Fatal(err)
+	}
+	symWorkerLog := filepath.Join(hostLogDir, "acp-worker-20261110_010203-5678.log")
+	symCliLog := filepath.Join(hostLogDir, "cli-20261110_010203.log")
+	for _, p := range []string{symWorkerLog, symCliLog} {
+		_ = os.WriteFile(p, []byte("log"), 0o600)
+		_ = os.Chtimes(p, oldTime, oldTime)
+	}
+	t.Setenv("AGY_PURE_API_HOME", symPureHome)
+	t.Setenv("AGY_APPDATA_LINK", hostCliRoot)
+	initConfig()
+	if got := gs.CleanupExpiredAcpLogs(now); got != 1 {
+		t.Fatalf("expected only 1 acp-worker log cleaned on symlinked host, got %d", got)
+	}
+	if _, err := os.Stat(symWorkerLog); !os.IsNotExist(err) {
+		t.Fatalf("expected symlinked-host old acp-worker log deleted, err=%v", err)
+	}
+	if _, err := os.Stat(symCliLog); err != nil {
+		t.Fatalf("symlinked-host cli-*.log must NEVER be deleted: %v", err)
 	}
 }
 

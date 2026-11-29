@@ -75,6 +75,7 @@ type Snapshot struct {
 	MediaRelayMaxConcurrency     int
 	PdfTextFastpathEnabled       bool
 	ConvKeepDays                 int
+	ConvMaxMB                    int
 	AcpLogKeepDays               int
 	AcpLogMaxMB                  int
 	EngineIdleGraceSec           int
@@ -492,6 +493,7 @@ func LoadFromEnv() *Snapshot {
 		MediaRelayMaxConcurrency:     mediaRelayMaxConcurrency,
 		PdfTextFastpathEnabled:       EnvBool("AGY_PDF_TEXT_FASTPATH", true),
 		ConvKeepDays:                 EnvIntAllowSigned("AGY_CONV_KEEP_DAYS", 0),
+		ConvMaxMB:                    EnvIntAllowSigned("AGY_CONV_MAX_MB", 0),
 		AcpLogKeepDays:               EnvIntAllowSigned("AGY_ACP_LOG_KEEP_DAYS", 0),
 		AcpLogMaxMB:                  EnvIntAllowSigned("AGY_ACP_LOG_MAX_MB", 64),
 		EngineIdleGraceSec:           EnvIntAllowSigned("AGY_ENGINE_IDLE_GRACE_SEC", 180),

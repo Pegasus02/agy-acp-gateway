@@ -362,13 +362,20 @@ func federatedUpgradeEngineInfo() (map[string]any, bool) {
 	return aggregateUpgradeEngineInfo(self, selfPending, primaryEnabled, reached)
 }
 
-var defaultBlockedAgyVersions = map[string]string{
+var defaultAlwaysBlockedAgyVersions = map[string]string{
 	"1.5.17": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
 	"1.5.18": "agy#1890 (--agent 4x Gemini quota burn) & agy#1872",
-	"1.5.19": "agy#1890 (--agent 4x Gemini quota burn), agy#1872 & agy#1916",
 }
 
-func blockedAgyVersionReason(ver string) string {
+func isBlockedVersionsDisabled(cfg *gwcfg.Snapshot) bool {
+	if cfg == nil || !cfg.BlockedAgyVersionsEnvSet {
+		return false
+	}
+	s := strings.TrimSpace(cfg.BlockedAgyVersionsRaw)
+	return s == "" || strings.EqualFold(s, "none")
+}
+
+func blockedAgyVersionReasonForMode(ver, effectiveMode string) string {
 	v := strings.TrimSpace(ver)
 	if v == "" {
 		return ""
@@ -378,10 +385,10 @@ func blockedAgyVersionReason(ver string) string {
 	}
 	cfg := gwcfg.Current()
 	if cfg.BlockedAgyVersionsEnvSet {
-		s := strings.TrimSpace(cfg.BlockedAgyVersionsRaw)
-		if s == "" || strings.EqualFold(s, "none") {
+		if isBlockedVersionsDisabled(cfg) {
 			return ""
 		}
+		s := strings.TrimSpace(cfg.BlockedAgyVersionsRaw)
 		for _, item := range strings.Split(s, ",") {
 			part := strings.TrimSpace(item)
 			if part == "" {
@@ -396,7 +403,7 @@ func blockedAgyVersionReason(ver string) string {
 				if hasColon && strings.TrimSpace(reason) != "" {
 					return strings.TrimSpace(reason)
 				}
-				if def, ok := defaultBlockedAgyVersions[bv]; ok {
+				if def, ok := defaultAlwaysBlockedAgyVersions[bv]; ok {
 					return def
 				}
 				return "blocked by AGY_BLOCKED_VERSIONS"
@@ -404,7 +411,23 @@ func blockedAgyVersionReason(ver string) string {
 		}
 		return ""
 	}
-	return defaultBlockedAgyVersions[v]
+	if reason, ok := defaultAlwaysBlockedAgyVersions[v]; ok {
+		return reason
+	}
+	mode := strings.ToLower(strings.TrimSpace(effectiveMode))
+	if mode == "" || mode == AgentModeAuto {
+		mode = resolveAgentModeForVersion(cfg.AgyAcpAgentMode, v)
+	} else {
+		mode = normalizeAgentModeConfig(mode)
+	}
+	if mode == AgentModeCustom && isAgyVersionAtLeast(v, 1, 5, 17) {
+		return "agy#1890 (--agent 4x Gemini quota burn in custom mode; set AGY_ACP_AGENT_MODE=auto or default, or use 1.5.16)"
+	}
+	return ""
+}
+
+func blockedAgyVersionReason(ver string) string {
+	return blockedAgyVersionReasonForMode(ver, resolveAgentModeForVersion(gwcfg.Current().AgyAcpAgentMode, ver))
 }
 
 func detectRunningAgyVersion(engInfo map[string]any, raw map[string]any) string {
@@ -472,19 +495,30 @@ func BuildUpgradePayload() map[string]any {
 	}
 	out["lastCheckError"] = extractUpgradeLastCheckError(raw, st, err)
 	runningVer := detectRunningAgyVersion(engInfo, raw)
-	blockedReason := blockedAgyVersionReason(runningVer)
 	cfg := gwcfg.Current()
 	activeAgentMode := GlobalEngine.ActiveAgentMode()
+	modeForRunning := resolveAgentModeForVersion(cfg.AgyAcpAgentMode, runningVer)
+	if GlobalEngine.IsAlive() {
+		modeForRunning = activeAgentMode
+	}
+	blockedReason := blockedAgyVersionReasonForMode(runningVer, modeForRunning)
+	effectiveOutMode := activeAgentMode
+	if !GlobalEngine.IsAlive() && runningVer != "" {
+		effectiveOutMode = modeForRunning
+	}
 	out["currentAgyVersion"] = runningVer
-	out["agentMode"] = activeAgentMode
+	out["agentMode"] = effectiveOutMode
 	out["agentModeConfig"] = normalizeAgentModeConfig(cfg.AgyAcpAgentMode)
 	out["shadowBuiltinSkills"] = cfg.AgyAcpShadowBuiltinSkills
+	out["defaultAgent1xSupported"] = true
+	out["blockedVersionsDisabled"] = isBlockedVersionsDisabled(cfg)
+	out["alwaysBlockedVersions"] = []string{"1.5.17", "1.5.18"}
 	out["currentVersionBlocked"] = blockedReason != ""
 	if blockedReason != "" {
-		if activeAgentMode == AgentModeDefault {
-			out["blockedVersionWarning"] = fmt.Sprintf("当前运行 agy %s（Default Agent 1x 模式已规避 #1890 4x 扣额，但仍存在 %s）；如需长期维持最新可设 AGY_BLOCKED_VERSIONS=none，或切回 1.5.16", runningVer, blockedReason)
+		if modeForRunning == AgentModeDefault {
+			out["blockedVersionWarning"] = fmt.Sprintf("当前运行 agy %s（Default Agent 1x 模式已规避 #1890 4x 扣额，但仍存在 %s）；如需强制放行可设 AGY_BLOCKED_VERSIONS=none，或升级至 1.5.19+ / 回退至 1.5.16", runningVer, blockedReason)
 		} else {
-			out["blockedVersionWarning"] = fmt.Sprintf("当前运行 agy %s 属于已知受限版本 (%s)，建议回退至 1.5.16 或切换 AGY_ACP_AGENT_MODE=auto/default", runningVer, blockedReason)
+			out["blockedVersionWarning"] = fmt.Sprintf("当前运行 agy %s 属于已知受限版本 (%s)，建议切换 AGY_ACP_AGENT_MODE=auto/default 或回退至 1.5.16", runningVer, blockedReason)
 		}
 	} else {
 		out["blockedVersionWarning"] = ""

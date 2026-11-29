@@ -62,7 +62,28 @@ var (
 	markerLiteReasonPrefix  = []byte(`reason="`)
 
 	monitorStickyEscalationTotal atomic.Int64
+	monitorProcessStartUnixNs    atomic.Int64
 )
+
+func init() {
+	monitorProcessStartUnixNs.Store(time.Now().UnixNano())
+}
+
+func getMonitorProcessStartAt() time.Time {
+	ns := monitorProcessStartUnixNs.Load()
+	if ns <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+func setMonitorProcessStartAtForTest(t time.Time) {
+	if t.IsZero() {
+		monitorProcessStartUnixNs.Store(0)
+	} else {
+		monitorProcessStartUnixNs.Store(t.UnixNano())
+	}
+}
 
 // MonitorStickyEscalationState exposes non-429 sticky escalation tracking (agy#1886 c2)
 // where an account/session repeatedly invokes severe_internal_risks_agy (>=3 times in 10m)
@@ -87,13 +108,15 @@ type monitorTripVerdict struct {
 }
 
 type monitorTripAccount struct {
-	until              time.Time
-	failAt             time.Time
-	okAt               time.Time
-	files              map[string]*monitorTripFile
-	inited             bool
-	severeFinishTimes  []time.Time
-	severeCallingTimes []time.Time
+	until                  time.Time
+	failAt                 time.Time
+	okAt                   time.Time
+	files                  map[string]*monitorTripFile
+	inited                 bool
+	severeFinishTimes      []time.Time
+	severeCallingTimes     []time.Time
+	liteRiskTriggeredTimes []time.Time
+	liteFailedTimes        []time.Time
 }
 
 // Lock order: monitorTrips.scanMu -> monitorTrips.stateMu (never reverse).
@@ -232,6 +255,10 @@ func pruneMonitorTimeWindow(ts []time.Time, cutoff, upper time.Time) []time.Time
 // logs a throttled MONITOR_STICKY_ESCALATION warning whenever >= 3 severe calls occur within 10m
 // (even with 0 sir_flash_lite 429 trips). Safe to call without holding monitorTrips.scanMu.
 func recordMonitorStickyEscalationCount(accountID string, severeCalls10m int, lastSevereAt, now time.Time, tripped429 bool) bool {
+	return recordMonitorStickyEscalationWithContext(accountID, severeCalls10m, severeCalls10m, severeCalls10m, lastSevereAt, now, tripped429)
+}
+
+func recordMonitorStickyEscalationWithContext(accountID string, severeCalls10m, effectiveSevere10m, postBootSevereCalls int, lastSevereAt, now time.Time, tripped429 bool) bool {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -239,6 +266,8 @@ func recordMonitorStickyEscalationCount(accountID string, severeCalls10m int, la
 	if id == "" {
 		id = "default"
 	}
+	bootAt := getMonitorProcessStartAt()
+	isPreBootOnly := !bootAt.IsZero() && postBootSevereCalls <= 0
 	shouldAlert := false
 	var acctAlerts, totalAlerts int64
 
@@ -256,15 +285,21 @@ func recordMonitorStickyEscalationCount(accountID string, severeCalls10m int, la
 	if !lastSevereAt.IsZero() {
 		st.LastSevereAt = lastSevereAt.UTC().Format(time.RFC3339)
 	}
-	if severeCalls10m >= monitorStickyEscalationThreshold {
-		lastAlert := monitorTrips.stickyCooldowns[id]
-		if lastAlert.IsZero() || now.Sub(lastAlert) >= monitorStickyEscalationCooldown {
-			monitorTrips.stickyCooldowns[id] = now
-			st.EscalationAlerts++
-			st.LastAlertAt = now.UTC().Format(time.RFC3339)
-			acctAlerts = st.EscalationAlerts
-			totalAlerts = monitorStickyEscalationTotal.Add(1)
-			shouldAlert = true
+	if effectiveSevere10m >= monitorStickyEscalationThreshold {
+		if isPreBootOnly {
+			if !lastSevereAt.IsZero() && lastSevereAt.After(monitorTrips.stickyCooldowns[id]) {
+				monitorTrips.stickyCooldowns[id] = lastSevereAt
+			}
+		} else {
+			lastAlert := monitorTrips.stickyCooldowns[id]
+			if lastAlert.IsZero() || now.Sub(lastAlert) >= monitorStickyEscalationCooldown {
+				monitorTrips.stickyCooldowns[id] = now
+				st.EscalationAlerts++
+				st.LastAlertAt = now.UTC().Format(time.RFC3339)
+				acctAlerts = st.EscalationAlerts
+				totalAlerts = monitorStickyEscalationTotal.Add(1)
+				shouldAlert = true
+			}
 		}
 	}
 	if st.SevereCalls10m > 0 || st.EscalationAlerts > 0 {
@@ -278,6 +313,8 @@ func recordMonitorStickyEscalationCount(accountID string, severeCalls10m int, la
 		LogEvent("MONITOR_STICKY_ESCALATION", "Detected sticky escalation to severe_internal_risks_agy (>=3 calls within 10m)", map[string]any{
 			"accountId":             id,
 			"severeCalls10m":        severeCalls10m,
+			"unbackedSevere10m":     effectiveSevere10m,
+			"postBootSevere10m":     postBootSevereCalls,
 			"tripped429":            tripped429,
 			"escalationAlerts":      acctAlerts,
 			"totalEscalationAlerts": totalAlerts,
@@ -304,6 +341,7 @@ func setMonitorTripForTest(accountID string, until time.Time) {
 }
 
 func resetMonitorTripsForTest() {
+	monitorProcessStartUnixNs.Store(0)
 	monitorTrips.scanMu.Lock()
 	monitorTrips.scanners = make(map[string]*monitorTripAccount)
 	monitorTrips.persistDir = ""
@@ -387,6 +425,8 @@ func ResetAccountMonitorState(accountID string, removeAccount bool) {
 			a.okAt = now
 			a.severeFinishTimes = nil
 			a.severeCallingTimes = nil
+			a.liteRiskTriggeredTimes = nil
+			a.liteFailedTimes = nil
 		}
 		monitorTrips.verdicts[id] = monitorTripVerdict{okAt: now}
 		delete(monitorTrips.stickyStates, id)
@@ -674,6 +714,17 @@ func (a *monitorTripAccount) applyLineWithHooks(line []byte, fileYear int, fileM
 	if onLiteFinish != nil {
 		onLiteFinish(ts)
 	}
+	inStickyWin := now.IsZero() || (!ts.Before(now.Add(-monitorStickyEscalationWindow)) && !ts.After(now.Add(time.Minute)))
+	healthyLite := isHealthyMonitorFinishLine(line)
+	if inStickyWin {
+		if healthyLite {
+			if bytes.Contains(line, markerLiteTriggeredTrue) {
+				a.liteRiskTriggeredTimes = append(a.liteRiskTriggeredTimes, ts)
+			}
+		} else {
+			a.liteFailedTimes = append(a.liteFailedTimes, ts)
+		}
+	}
 	if bytes.Contains(line, markerLiteFailedTag) {
 		if !isResourceExhaustedLine(line) {
 			return
@@ -694,7 +745,7 @@ func (a *monitorTripAccount) applyLineWithHooks(line []byte, fileYear int, fileM
 		}
 		return
 	}
-	if isHealthyMonitorFinishLine(line) {
+	if healthyLite {
 		if ts.After(a.okAt) {
 			a.okAt = ts
 		}
@@ -922,9 +973,43 @@ func scanMonitorTripAccount(accountID, logDir string, now time.Time) {
 	upper := now.Add(time.Minute)
 	a.severeFinishTimes = pruneMonitorTimeWindow(a.severeFinishTimes, cutoff, upper)
 	a.severeCallingTimes = pruneMonitorTimeWindow(a.severeCallingTimes, cutoff, upper)
+	a.liteRiskTriggeredTimes = pruneMonitorTimeWindow(a.liteRiskTriggeredTimes, cutoff, upper)
+	a.liteFailedTimes = pruneMonitorTimeWindow(a.liteFailedTimes, cutoff, upper)
 	recentSevere := len(a.severeFinishTimes)
 	if len(a.severeCallingTimes) > recentSevere {
 		recentSevere = len(a.severeCallingTimes)
+	}
+	bootAt := getMonitorProcessStartAt()
+	postBootSevere := recentSevere
+	if !bootAt.IsZero() {
+		postFinish := 0
+		for _, ts := range a.severeFinishTimes {
+			if !ts.Before(bootAt) {
+				postFinish++
+			}
+		}
+		postCalling := 0
+		for _, ts := range a.severeCallingTimes {
+			if !ts.Before(bootAt) {
+				postCalling++
+			}
+		}
+		postBootSevere = postFinish
+		if postCalling > postBootSevere {
+			postBootSevere = postCalling
+		}
+	}
+	unbackedSevere10m := recentSevere - len(a.liteRiskTriggeredTimes)
+	if unbackedSevere10m < 0 {
+		unbackedSevere10m = 0
+	}
+	failedBackedSevere10m := recentSevere
+	if len(a.liteFailedTimes) < failedBackedSevere10m {
+		failedBackedSevere10m = len(a.liteFailedTimes)
+	}
+	effectiveSevere10m := unbackedSevere10m
+	if failedBackedSevere10m > effectiveSevere10m {
+		effectiveSevere10m = failedBackedSevere10m
 	}
 	var lastSevereAt time.Time
 	for _, ts := range a.severeFinishTimes {
@@ -958,7 +1043,7 @@ func scanMonitorTripAccount(accountID, logDir string, now time.Time) {
 	until := a.until
 	monitorTrips.scanMu.Unlock()
 
-	recordMonitorStickyEscalationCount(accountID, recentSevere, lastSevereAt, now, isTripped)
+	recordMonitorStickyEscalationWithContext(accountID, recentSevere, effectiveSevere10m, postBootSevere, lastSevereAt, now, isTripped)
 
 	if isTripped && !wasTripped {
 		LogEvent("MONITOR_TRIP_ENTER", "agy safety monitor (sir_flash_lite) is capacity-limited; account removed from tool routing until reset", map[string]any{
@@ -976,6 +1061,13 @@ var (
 	monitorTripDoneCh   chan struct{}
 	monitorTripLoopRuns bool
 )
+
+func isMonitorTripWatcherRunning() bool {
+	monitorTripLoopMu.Lock()
+	running := monitorTripLoopRuns
+	monitorTripLoopMu.Unlock()
+	return running
+}
 
 func (am *AccountManager) scanAllMonitorTrips(now time.Time) {
 	accs := am.ListAccounts()

@@ -1487,5 +1487,87 @@ class UpgradeGateTests(unittest.TestCase):
         self.assertIn("coder/acp-go-sdk", watch.REFERENCES)
         self.assertIn("modelcontextprotocol/go-sdk", watch.REFERENCES)
 
+    def test_mode_aware_local_upgrade_and_upstream_watch_official_json(self):
+        import io
+
+        env_keys = ("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ACP_AGENT_MODE")
+        clean = {k: v for k, v in os.environ.items() if k not in env_keys}
+
+        # 1. Narrowed ALWAYS_BLOCKED_AGY_VERSIONS / DEFAULT_BLOCKED_AGY_VERSIONS to 1.5.17 & 1.5.18
+        with patch.dict(os.environ, clean, clear=True):
+            self.assertEqual(set(upgrade.ALWAYS_BLOCKED_AGY_VERSIONS.keys()), {"1.5.17", "1.5.18"})
+            self.assertEqual(upgrade.DEFAULT_BLOCKED_AGY_VERSIONS, upgrade.ALWAYS_BLOCKED_AGY_VERSIONS)
+            for ver in ("1.5.17", "1.5.18"):
+                self.assertIn("agy#1890", upgrade.DEFAULT_BLOCKED_AGY_VERSIONS[ver])
+                self.assertIn("agy#1872", upgrade.DEFAULT_BLOCKED_AGY_VERSIONS[ver])
+
+            # normalize_agent_mode_config defaults to "auto" and handles aliases
+            self.assertEqual(upgrade.normalize_agent_mode_config(), "auto")
+            self.assertEqual(upgrade.normalize_agent_mode_config("default"), "default")
+            self.assertEqual(upgrade.normalize_agent_mode_config("1x"), "default")
+            self.assertEqual(upgrade.normalize_agent_mode_config("custom"), "custom")
+            self.assertEqual(upgrade.normalize_agent_mode_config("ws-bridge"), "custom")
+
+            # Under auto / default: 1.5.19 & 1.5.20 are allowed, while 1.5.17 & 1.5.18 remain blocked
+            for mode in ("auto", "default"):
+                os.environ["AGY_ACP_AGENT_MODE"] = mode
+                self.assertIsNone(upgrade.blocked_agy_reason("1.5.16"))
+                self.assertIsNotNone(upgrade.blocked_agy_reason("1.5.17"))
+                self.assertIsNotNone(upgrade.blocked_agy_reason("1.5.18"))
+                self.assertIsNone(upgrade.blocked_agy_reason("1.5.19"))
+                self.assertIsNone(upgrade.blocked_agy_reason("1.5.20"))
+                upgrade.ensure_version_not_blocked("1.5.19")
+
+            # Under custom: >=1.5.17 (including 1.5.19 & 1.5.20) is blocked with agy#1890
+            os.environ["AGY_ACP_AGENT_MODE"] = "custom"
+            self.assertIsNone(upgrade.blocked_agy_reason("1.5.16"))
+            for ver in ("1.5.17", "1.5.18", "1.5.19", "1.5.20"):
+                reason = upgrade.blocked_agy_reason(ver)
+                self.assertIsNotNone(reason)
+                self.assertIn("agy#1890", reason)
+                with self.assertRaisesRegex(ValueError, "blocked"):
+                    upgrade.ensure_version_not_blocked(ver)
+
+        # 2. Both AGY_ALLOW_BLOCKED_VERSION=1 and AGY_ALLOW_BLOCKED_VERSIONS=1 override ensure_version_not_blocked
+        for env_var in ("AGY_ALLOW_BLOCKED_VERSION", "AGY_ALLOW_BLOCKED_VERSIONS"):
+            with patch.dict(os.environ, {**clean, "AGY_ACP_AGENT_MODE": "custom", env_var: "1"}, clear=True):
+                self.assertTrue(upgrade.allow_blocked_env())
+                upgrade.ensure_version_not_blocked("1.5.18")
+                upgrade.ensure_version_not_blocked("1.5.19")
+
+        # 3. instance_env propagates normalized AGY_ACP_AGENT_MODE
+        for raw_mode, expected_mode in (("", "auto"), ("default", "default"), ("custom", "custom")):
+            with patch.dict(os.environ, {**clean, "AGY_ACP_AGENT_MODE": raw_mode}, clear=True):
+                ienv = upgrade.instance_env(self.stage, "fake", self.stage / "fakeacp")
+                self.assertEqual(ienv["AGY_ACP_AGENT_MODE"], expected_mode)
+
+        # 4. upstream_watch includes agent_mode in official JSON (snapshot, --official-only, and stdout)
+        fake_rel = {
+            "tag_name": "1.5.19",
+            "published_at": "2026-11-29T00:00:00Z",
+            "html_url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/agy.tar.gz",
+        }
+        state_dir = self.root / "watch-state"
+        for mode, expect_blocked in (("auto", False), ("default", False), ("custom", True)):
+            out_buf = io.StringIO()
+            with patch.dict(os.environ, {**clean, "AGY_ACP_AGENT_MODE": mode}, clear=True), \
+                    patch.object(watch, "STATE", state_dir), \
+                    patch.object(watch, "latest_official", return_value=fake_rel), \
+                    patch.object(sys, "argv", ["upstream_watch.py", "--official-only"]), \
+                    contextlib.redirect_stdout(out_buf):
+                self.assertEqual(watch.main(), 0)
+            stdout_doc = json.loads(out_buf.getvalue())
+            self.assertEqual(stdout_doc["agent_mode"], mode)
+            self.assertEqual(stdout_doc["blocked"], expect_blocked)
+            saved_doc = json.loads((state_dir / "upstream-latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_doc["official"]["agent_mode"], mode)
+            self.assertEqual(saved_doc["official"]["blocked"], expect_blocked)
+
+        with patch.dict(os.environ, {**clean, "AGY_ACP_AGENT_MODE": "default"}, clear=True), \
+                patch.object(watch, "REFERENCES", []):
+            snap = watch.snapshot(fake_rel)
+            self.assertEqual(snap["official"]["agent_mode"], "default")
+            self.assertFalse(snap["official"]["blocked"])
+
 if __name__ == "__main__":
     unittest.main()

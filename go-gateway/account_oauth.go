@@ -805,9 +805,12 @@ waitLoop:
 	for time.Now().Before(deadline) {
 		am.InvalidateTokenCache(acc.ID)
 		if am.HasOAuthToken(acc.ID) {
-			select {
-			case <-sess.done:
-			case <-time.After(500 * time.Millisecond):
+			grace := min(2*time.Second, time.Until(deadline))
+			if grace > 0 {
+				select {
+				case <-sess.done:
+				case <-time.After(grace):
+				}
 			}
 			break waitLoop
 		}
@@ -849,6 +852,52 @@ waitLoop:
 	return tier, cnt, nil
 }
 
+func hasNonEmptyStringField(m map[string]any, keys ...string) bool {
+	if m == nil {
+		return false
+	}
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// validateImportedOAuthTokenJSON strips any UTF-8 BOM + outer whitespace and validates
+// in memory that rawToken is a JSON object containing a non-empty token string in either
+// top-level access_token/refresh_token/id_token/token or nested token.{access_token,refresh_token,id_token}.
+// It NEVER echoes raw token bytes in any returned error message.
+func validateImportedOAuthTokenJSON(rawToken string) ([]byte, error) {
+	noBOM := strings.TrimPrefix(strings.TrimSpace(rawToken), "\xef\xbb\xbf")
+	trimmed := strings.TrimSpace(strings.TrimPrefix(noBOM, "\xef\xbb\xbf"))
+	if trimmed == "" {
+		return nil, errors.New("凭据内容为空，请粘贴完整的 JSON 格式 antigravity-oauth-token 文件内容")
+	}
+	rawBytes := []byte(trimmed)
+	if !json.Valid(rawBytes) {
+		return nil, errors.New("凭据格式无效：必须是合法的 JSON 对象（请粘贴完整的 antigravity-oauth-token 文件内容）")
+	}
+	var decoded any
+	if err := unmarshalJSONPreserveNumbers(rawBytes, &decoded); err != nil {
+		return nil, errors.New("凭据格式无效：JSON 解析失败，请检查粘贴内容是否完整")
+	}
+	obj, ok := decoded.(map[string]any)
+	if !ok || obj == nil {
+		return nil, errors.New("凭据格式无效：JSON 顶层必须是对象")
+	}
+	valid := hasNonEmptyStringField(obj, "access_token", "refresh_token", "id_token", "token")
+	if !valid {
+		if nested, okN := obj["token"].(map[string]any); okN && nested != nil {
+			valid = hasNonEmptyStringField(nested, "access_token", "refresh_token", "id_token")
+		}
+	}
+	if !valid {
+		return nil, errors.New("凭据缺少有效令牌字段（需包含非空的 access_token / refresh_token / id_token / token）")
+	}
+	return append(rawBytes, '\n'), nil
+}
+
 // ImportOAuthToken writes a pasted antigravity-oauth-token file content directly into the account's isolated directory.
 func (am *AccountManager) ImportOAuthToken(accountID, rawToken string) (tierLabel string, modelsCount int, err error) {
 	accountID = strings.ToLower(strings.TrimSpace(accountID))
@@ -856,40 +905,90 @@ func (am *AccountManager) ImportOAuthToken(accountID, rawToken string) (tierLabe
 	if !ok {
 		return "", 0, fmt.Errorf("未找到账号 %q", accountID)
 	}
-	trimmed := strings.TrimSpace(rawToken)
-	if len(trimmed) < 20 {
-		return "", 0, errors.New("凭据内容过短，请粘贴完整的 antigravity-oauth-token / jetski-standalone-oauth-token 文件内容")
+	cleanPayload, err := validateImportedOAuthTokenJSON(rawToken)
+	if err != nil {
+		return "", 0, err
 	}
 	opMu := am.accountOpLock(acc.ID)
 	opMu.Lock()
 	defer opMu.Unlock()
 
-	am.oauthMu.Lock()
-	if old, exists := am.oauthActive[acc.ID]; exists && old != nil {
-		am.cancelOAuthSessionLocked(old, false)
-	}
-	am.oauthMu.Unlock()
-
 	if _, err := am.ResolveAccountProxyChecked(acc); err != nil {
 		return "", 0, err
 	}
+
+	tokPath := am.AccountTokenPath(acc.ID)
+	if tokPath == "" || isWindowsCDrivePath(tokPath) {
+		return "", 0, errors.New("凭据目标路径受限或无效")
+	}
+	if fi, lErr := os.Lstat(tokPath); lErr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", 0, errors.New("拒绝覆盖符号链接凭据文件 (C2 保护)")
+		}
+		if fi.IsDir() {
+			return "", 0, errors.New("凭据目标路径是目录，无法写入")
+		}
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return "", 0, errors.New("检查凭据目标路径状态失败")
+	}
+	bakPath := tokPath + ".oauth-bak"
+	if bfi, bErr := os.Lstat(bakPath); bErr == nil {
+		if bfi.Mode()&os.ModeSymlink != 0 || bfi.IsDir() {
+			return "", 0, errors.New("凭据备份路径异常，拒绝写入")
+		}
+	}
+
+	am.oauthMu.Lock()
+	if old, exists := am.oauthActive[acc.ID]; exists && old != nil {
+		am.cancelOAuthSessionLocked(old, true)
+	}
+	am.oauthMu.Unlock()
+
+	wasRunning := false
 	if !acc.Primary {
+		wasRunning, _, _ = am.IsWorkerRunning(acc.ID)
 		am.StopAccountWorker(acc.ID)
 	}
 
-	tokPath := am.AccountTokenPath(acc.ID)
 	if err := os.MkdirAll(filepath.Dir(tokPath), 0o700); err != nil {
-		return "", 0, err
+		if wasRunning && acc.Enabled {
+			_ = am.EnsureAccountWorkerRunning(acc.ID)
+		}
+		return "", 0, errors.New("创建凭据目录失败")
 	}
 	_ = am.EnsureAccountSandboxSeeded(acc.ID)
-	tmp := tokPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(trimmed+"\n"), 0o600); err != nil {
-		return "", 0, err
+
+	if fi, lErr := os.Lstat(tokPath); lErr == nil && (fi.Mode()&os.ModeSymlink != 0 || fi.IsDir()) {
+		if wasRunning && acc.Enabled {
+			_ = am.EnsureAccountWorkerRunning(acc.ID)
+		}
+		return "", 0, errors.New("拒绝覆盖符号链接凭据文件 (C2 保护)")
 	}
-	if err := os.Rename(tmp, tokPath); err != nil {
-		return "", 0, err
+
+	hadBackup := false
+	if fi, lErr := os.Lstat(tokPath); lErr == nil && fi.Mode().IsRegular() {
+		if err := os.Rename(tokPath, bakPath); err != nil {
+			if wasRunning && acc.Enabled {
+				_ = am.EnsureAccountWorkerRunning(acc.ID)
+			}
+			return "", 0, errors.New("备份原凭据文件失败")
+		}
+		hadBackup = true
+	} else if _, bErr := os.Lstat(bakPath); bErr == nil {
+		hadBackup = true
 	}
-	_ = os.Remove(tokPath + ".oauth-bak")
+
+	if err := writeAtomicFileWithPerm(tokPath, cleanPayload, 0o600, false); err != nil {
+		if hadBackup {
+			_ = os.Rename(bakPath, tokPath)
+		}
+		am.InvalidateTokenCache(acc.ID)
+		if wasRunning && acc.Enabled {
+			_ = am.EnsureAccountWorkerRunning(acc.ID)
+		}
+		return "", 0, errors.New("原子写入凭据文件失败")
+	}
+	_ = os.Remove(bakPath)
 	am.InvalidateTokenCache(acc.ID)
 	InvalidateCreditsTierCache(am.AccountGeminiDir(acc.ID))
 	am.ClearAccountCooldown(acc.ID)

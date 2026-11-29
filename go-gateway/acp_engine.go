@@ -496,6 +496,13 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	geminiDir := PureApiHome
 	procCwd := DefaultCwd
 	if !isMediaRelay && !isImageGen && effectiveMode == AgentModeDefault {
+		if err := verifyDefaultAgentSandboxReady(PureApiHome); err != nil {
+			LogEvent("ACP_SANDBOX_VERIFY_FAILED", "Refusing to start Default Agent 1x engine without verified PreToolUse hooks and strict settings", map[string]any{
+				"home":  PureApiHome,
+				"error": err.Error(),
+			})
+			return err
+		}
 		procCwd = ensureDefaultAgentEmptyCwd()
 	}
 	agyHome := resolveIsolatedAgyHome(PureApiHome)

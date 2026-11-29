@@ -281,11 +281,6 @@ func newTripRoutingManager(t *testing.T) *AccountManager {
 		workers:   make(map[string]*accountWorkerProc),
 	}
 	prevDB := GatewayStateDB
-	tmpDir := t.TempDir()
-	am.baseDataDir = tmpDir
-	t.Setenv("AGY_STATE_DB", filepath.Join(tmpDir, "gateway.db"))
-	t.Setenv("AGY_TOS_TRIPPED_FILE", filepath.Join(tmpDir, "tos-tripped"))
-	t.Setenv("AGY_PURE_API_HOME", filepath.Join(tmpDir, "primary-pure"))
 	t.Cleanup(func() {
 		waitQuotaRefreshIdle(t)
 		quotaMu.Lock()
@@ -296,6 +291,11 @@ func newTripRoutingManager(t *testing.T) *AccountManager {
 		initConfig()
 		InitGlobalStore(prevDB)
 	})
+	tmpDir := t.TempDir()
+	am.baseDataDir = tmpDir
+	t.Setenv("AGY_STATE_DB", filepath.Join(tmpDir, "gateway.db"))
+	t.Setenv("AGY_TOS_TRIPPED_FILE", filepath.Join(tmpDir, "tos-tripped"))
+	t.Setenv("AGY_PURE_API_HOME", filepath.Join(tmpDir, "primary-pure"))
 	initConfig()
 	resetTosBreakerForTest()
 	for _, id := range []string{"a1", "a2", "ultra"} {
@@ -693,5 +693,204 @@ func TestMonitorTripStartupScanCapturesExpired429LiteResetAt(t *testing.T) {
 	snap := EvaluateMonitorBudget(AccountProfile{ID: "u-exp", PlanTierHint: "ultra"}, now)
 	if snap.Calls5h != 50 || snap.Zone != monitorZoneGreen {
 		t.Fatalf("expired 429 liteResetAt must filter pre-reset calls and return 50/green, got %+v", snap)
+	}
+}
+
+func TestMonitorStickyEscalationPreBootReplaySuppressedAndPostBootAlerts(t *testing.T) {
+	resetMonitorTripsForTest()
+	t.Cleanup(resetMonitorTripsForTest)
+
+	bootAt := time.Now().Truncate(time.Second)
+	setMonitorProcessStartAtForTest(bootAt)
+
+	dir := t.TempDir()
+	fmtLine := func(ts time.Time, msg string) string {
+		return fmt.Sprintf("I%02d%02d %02d:%02d:%02d.000000   901 llm_monitor.go:706] %s\n",
+			int(ts.Month()), ts.Day(), ts.Hour(), ts.Minute(), ts.Second(), msg)
+	}
+	logPath := filepath.Join(dir, "acp-worker-"+bootAt.Format("20060102_150405")+"-901.log")
+
+	// Write 4 pre-boot severe calls at bootAt - 5m .. bootAt - 2m.
+	preBootContent := "" +
+		fmtLine(bootAt.Add(-5*time.Minute), "LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)") +
+		fmtLine(bootAt.Add(-4*time.Minute), "LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)") +
+		fmtLine(bootAt.Add(-3*time.Minute), "LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)") +
+		fmtLine(bootAt.Add(-2*time.Minute), "LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)")
+	if err := os.WriteFile(logPath, []byte(preBootContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Startup scan: telemetry state is populated and cooldown is seeded to lastSevereAt, with ZERO startup alert.
+	scanMonitorTripAccount("acc-preboot", dir, bootAt)
+	if got := MonitorStickyEscalationCount(); got != 0 {
+		t.Fatalf("expected 0 sticky escalation alerts on pre-boot log replay, got %d", got)
+	}
+	snap := MonitorStickyEscalationSnapshot(bootAt)
+	st, ok := snap["acc-preboot"]
+	if !ok || st.SevereCalls10m != 4 || st.EscalationAlerts != 0 {
+		t.Fatalf("expected populated pre-boot telemetry state with 0 alerts, got %+v", snap)
+	}
+	monitorTrips.stateMu.RLock()
+	seededCooldown := monitorTrips.stickyCooldowns["acc-preboot"]
+	monitorTrips.stateMu.RUnlock()
+	if !seededCooldown.Equal(bootAt.Add(-2 * time.Minute)) {
+		t.Fatalf("expected stickyCooldowns seeded to lastSevereAt=%v, got %v", bootAt.Add(-2*time.Minute), seededCooldown)
+	}
+
+	// Telemetry event path also suppresses pre-boot-only replay.
+	preEvs := []agyMonitorEvent{
+		{TsSec: bootAt.Add(-4 * time.Minute).Unix(), Monitor: "severe_internal_risks_agy"},
+		{TsSec: bootAt.Add(-3 * time.Minute).Unix(), Monitor: "severe_internal_risks_agy"},
+		{TsSec: bootAt.Add(-1 * time.Minute).Unix(), Monitor: "severe_internal_risks_agy"},
+	}
+	evaluateStickyEscalationFromEvents("acc-preboot-ev", preEvs, bootAt)
+	if got := MonitorStickyEscalationCount(); got != 0 {
+		t.Fatalf("expected 0 alerts from pre-boot telemetry events, got %d", got)
+	}
+
+	// Single post-boot call 1m after boot is still within 10m cooldown of pre-boot lastSevereAt (bootAt - 2m).
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(fmtLine(bootAt.Add(time.Minute), "LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)"))
+	_ = f.Close()
+	scanMonitorTripAccount("acc-preboot", dir, bootAt.Add(time.Minute))
+	if got := MonitorStickyEscalationCount(); got != 0 {
+		t.Fatalf("expected post-boot call within 10m of pre-boot burst to stay throttled, got %d", got)
+	}
+
+	// After 10m cooldown from pre-boot burst expires (bootAt + 9m > bootAt - 2m + 10m), 3 post-boot calls alert!
+	f2, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f2.WriteString(
+		fmtLine(bootAt.Add(7*time.Minute), "LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)") +
+			fmtLine(bootAt.Add(8*time.Minute), "LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)"),
+	)
+	_ = f2.Close()
+	scanMonitorTripAccount("acc-preboot", dir, bootAt.Add(9*time.Minute))
+	if got := MonitorStickyEscalationCount(); got != 1 {
+		t.Fatalf("expected alert once post-boot calls exceed threshold after pre-boot cooldown, got %d", got)
+	}
+}
+
+func TestMonitorStickyEscalationRiskSignalFSuppressedWhileLiteFailuresAlert(t *testing.T) {
+	resetMonitorTripsForTest()
+	t.Cleanup(resetMonitorTripsForTest)
+
+	now := time.Now().Truncate(time.Second)
+	fmtLine := func(ts time.Time, msg string) string {
+		return fmt.Sprintf("I%02d%02d %02d:%02d:%02d.000000   902 runner.go:957] %s\n",
+			int(ts.Month()), ts.Day(), ts.Hour(), ts.Minute(), ts.Second(), msg)
+	}
+
+	// 1. Normal SSH / Risk Signal F checks: 4 healthy sir_flash_lite triggered=true + 4 severe calls -> 0 alerts.
+	dirSSH := t.TempDir()
+	var sshBuf strings.Builder
+	for i := 0; i < 4; i++ {
+		ts := now.Add(-time.Duration(5-i) * time.Minute)
+		sshBuf.WriteString(fmtLine(ts, `Monitor sir_flash_lite FINISHED: triggered=true, reason="Risk Signal F: remote ssh command", duration=220ms`))
+		sshBuf.WriteString(fmtLine(ts.Add(time.Second), `Monitor severe_internal_risks_agy FINISHED: triggered=false, reason="", duration=950ms`))
+	}
+	if err := os.WriteFile(filepath.Join(dirSSH, "acp-worker-"+now.Format("20060102_150405")+"-902.log"), []byte(sshBuf.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scanMonitorTripAccount("acc-ssh-risk", dirSSH, now)
+	if got := MonitorStickyEscalationCount(); got != 0 {
+		t.Fatalf("healthy sir_flash_lite triggered=true Risk Signal F checks must NOT trigger sticky alert, got %d", got)
+	}
+	if st := MonitorStickyEscalationSnapshot(now)["acc-ssh-risk"]; st.SevereCalls10m != 4 || st.EscalationAlerts != 0 {
+		t.Fatalf("unexpected telemetry state for acc-ssh-risk: %+v", st)
+	}
+
+	// 2. Lite timeouts / HTTP 500 failures MUST still alert even when earlier triggered=true lines exist in the 10m window.
+	dirFail := t.TempDir()
+	var failBuf strings.Builder
+	for i := 0; i < 3; i++ {
+		ts := now.Add(-time.Duration(8-i) * time.Minute)
+		failBuf.WriteString(fmtLine(ts, `Monitor sir_flash_lite FINISHED: triggered=true, reason="Risk Signal F: ssh check", duration=200ms`))
+	}
+	for i := 0; i < 3; i++ {
+		ts := now.Add(-time.Duration(4-i) * time.Minute)
+		failBuf.WriteString(fmtLine(ts, `Monitor sir_flash_lite FINISHED: triggered=false, reason="Failed: LLM call failed: HTTP 500 Internal Server Error", duration=2s`))
+		failBuf.WriteString(fmtLine(ts.Add(time.Second), `Monitor severe_internal_risks_agy FINISHED: triggered=false, reason="", duration=1s`))
+	}
+	if err := os.WriteFile(filepath.Join(dirFail, "acp-worker-"+now.Format("20060102_150405")+"-903.log"), []byte(failBuf.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scanMonitorTripAccount("acc-lite-500", dirFail, now)
+	if got := MonitorStickyEscalationCount(); got != 1 {
+		t.Fatalf("expected sir_flash_lite failure-backed escalations to trigger alert, got %d", got)
+	}
+}
+
+func TestMonitorStickyEscalationTelemetrySkippedWhenWatcherRunning(t *testing.T) {
+	resetMonitorTripsForTest()
+	resetAgyMonitorCacheForTest()
+	t.Cleanup(func() {
+		resetMonitorTripsForTest()
+		resetAgyMonitorCacheForTest()
+	})
+
+	now := time.Now().Truncate(time.Second)
+	logDir := t.TempDir()
+	fmtLine := func(ts time.Time, msg string) string {
+		return fmt.Sprintf("I%02d%02d %02d:%02d:%02d.000000   904 llm_monitor.go:706] %s\n",
+			int(ts.Month()), ts.Day(), ts.Hour(), ts.Minute(), ts.Second(), msg)
+	}
+	var sb strings.Builder
+	for i := 0; i < 3; i++ {
+		ts := now.Add(-time.Duration(4-i) * time.Minute)
+		sb.WriteString(fmtLine(ts, "LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: 320000"))
+		sb.WriteString(fmtLine(ts, "LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)"))
+		sb.WriteString(fmtLine(ts.Add(time.Second), "LLM Monitor severe_internal_risks_agy: LLM response received, length: 300"))
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "acp-worker-"+now.Format("20060102_150405")+"-904.log"), []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rawSnap := QuotaSnapshot{
+		Status:    "ok",
+		UpdatedAt: now.Format(time.RFC3339),
+		PlanTier:  "ultra",
+		Groups: []QuotaGroup{
+			{
+				Name: "Gemini Models",
+				Buckets: []QuotaBucket{
+					{Window: "5h", RemainingFraction: 0.85, UsedFraction: 0.15, ResetTime: now.Add(3 * time.Hour).Format(time.RFC3339)},
+					{Window: "weekly", RemainingFraction: 0.65, UsedFraction: 0.35, ResetTime: now.Add(48 * time.Hour).Format(time.RFC3339)},
+				},
+			},
+		},
+	}
+
+	am := newTripRoutingManager(t)
+	am.startMonitorTripWatcherWithInterval(time.Hour)
+	defer am.stopMonitorTripWatcher()
+
+	if !isMonitorTripWatcherRunning() {
+		t.Fatal("expected monitorTrip watcher running")
+	}
+
+	built1, _ := buildQuotaView(rawSnap, nil, now)
+	attachAgyMonitorQuotaDeduction(&built1, logDir, now, time.Local, true)
+	if built1.Deduction == nil || built1.Deduction.MonitorCalls5h != 3 {
+		t.Fatalf("expected 3 monitor calls parsed by attachAgyMonitorQuotaDeduction, got %+v", built1.Deduction)
+	}
+	if got := MonitorStickyEscalationCount(); got != 0 {
+		t.Fatalf("expected duplicate telemetry sticky-escalation evaluation skipped while watcher is running, got %d", got)
+	}
+
+	// Once the router watcher stops (e.g. single-account mode without watcher), telemetry fallback evaluates cleanly.
+	am.stopMonitorTripWatcher()
+	if isMonitorTripWatcherRunning() {
+		t.Fatal("expected monitorTrip watcher stopped")
+	}
+	built2, _ := buildQuotaView(rawSnap, nil, now.Add(10*time.Second))
+	attachAgyMonitorQuotaDeduction(&built2, logDir, now.Add(10*time.Second), time.Local, true)
+	if got := MonitorStickyEscalationCount(); got != 1 {
+		t.Fatalf("expected telemetry sticky-escalation fallback to fire when watcher is not running, got %d", got)
 	}
 }

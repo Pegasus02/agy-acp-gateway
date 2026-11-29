@@ -1260,3 +1260,112 @@ func TestRound5CrossRoundTurnClaimedAndMultiTurnToolChoiceTransitions(t *testing
 		history = append(history, map[string]any{"role": "assistant", "content": reply})
 	}
 }
+
+func TestRound5_FunctionDeclarationEnumSanitizationAndStructuredOutputSliceCopy(t *testing.T) {
+	// 1. []any enum: drops nil, "", whitespace-only; preserves exact non-whitespace strings (no SanitizeOutboundText),
+	// preserves json.Number (>53-bit), bool, and numeric scalars; never mutates caller slice.
+	callerAny := []any{
+		nil,
+		"",
+		"   ",
+		"\t\n",
+		"the assistant",
+		"  keep exact spaces  ",
+		json.Number("9007199254740993"),
+		true,
+		false,
+		0,
+		42.5,
+	}
+	callerAnyBackup := append([]any(nil), callerAny...)
+	clean1 := sanitizeSchemaNode(map[string]any{
+		"type": "string",
+		"enum": callerAny,
+	}).(map[string]any)
+
+	for i := range callerAny {
+		if fmt.Sprintf("%#v", callerAny[i]) != fmt.Sprintf("%#v", callerAnyBackup[i]) {
+			t.Fatalf("caller []any mutated at index %d: got %#v want %#v", i, callerAny[i], callerAnyBackup[i])
+		}
+	}
+	gotEnum1, ok := clean1["enum"].([]any)
+	if !ok || len(gotEnum1) != 7 {
+		t.Fatalf("expected 7 valid enum scalars kept, got %#v", clean1["enum"])
+	}
+	if gotEnum1[0] != "the assistant" || gotEnum1[1] != "  keep exact spaces  " {
+		t.Fatalf("enum strings corrupted or trimmed: %#v", gotEnum1)
+	}
+	if jn, okN := gotEnum1[2].(json.Number); !okN || jn.String() != "9007199254740993" {
+		t.Fatalf("expected >53-bit json.Number preserved, got %T %v", gotEnum1[2], gotEnum1[2])
+	}
+	if gotEnum1[3] != true || gotEnum1[4] != false || gotEnum1[5] != 0 || gotEnum1[6] != 42.5 {
+		t.Fatalf("unexpected scalar values in enum: %#v", gotEnum1)
+	}
+	encoded1, err := json.Marshal(clean1)
+	if err != nil || !strings.Contains(string(encoded1), "9007199254740993") {
+		t.Fatalf("marshaled schema lost >53-bit precision: %s (err=%v)", string(encoded1), err)
+	}
+
+	// 2. []string enum: drops "" and whitespace-only without mutating caller slice
+	callerStrs := []string{"", " \t ", "the provider", "  padded "}
+	cleanStrs := sanitizeSchemaNode(map[string]any{
+		"type": "string",
+		"enum": callerStrs,
+	}).(map[string]any)
+	if callerStrs[0] != "" || callerStrs[2] != "the provider" {
+		t.Fatalf("caller []string was mutated: %#v", callerStrs)
+	}
+	gotEnumStrs, ok := cleanStrs["enum"].([]any)
+	if !ok || len(gotEnumStrs) != 2 || gotEnumStrs[0] != "the provider" || gotEnumStrs[1] != "  padded " {
+		t.Fatalf("unexpected []string enum sanitization result: %#v", cleanStrs["enum"])
+	}
+
+	// 3. Empty or all-invalid enum: omits "enum" completely and backfills type="string" ONLY when type/properties/items are all nil
+	for idx, raw := range []map[string]any{
+		{"enum": []any{}},
+		{"enum": []string{"", "   "}},
+		{"enum": []any{nil, "", "\n\t"}},
+	} {
+		c := sanitizeSchemaNode(raw).(map[string]any)
+		if _, hasEnum := c["enum"]; hasEnum {
+			t.Fatalf("case %d: expected empty/invalid enum omitted, got %+v", idx, c)
+		}
+		if c["type"] != "string" {
+			t.Fatalf("case %d: expected type backfilled to 'string', got %+v", idx, c)
+		}
+	}
+
+	cInt := sanitizeSchemaNode(map[string]any{"type": "integer", "enum": []any{}}).(map[string]any)
+	if _, hasEnum := cInt["enum"]; hasEnum || cInt["type"] != "integer" {
+		t.Fatalf("expected typed empty enum to keep type='integer' and omit enum, got %+v", cInt)
+	}
+	cProps := sanitizeSchemaNode(map[string]any{
+		"properties": map[string]any{"x": map[string]any{"type": "string"}},
+		"enum":       []any{""},
+	}).(map[string]any)
+	if _, hasEnum := cProps["enum"]; hasEnum || cProps["type"] != nil {
+		t.Fatalf("expected properties schema with empty enum not to backfill type='string', got %+v", cProps)
+	}
+
+	// 4. sanitizeStructuredOutputSchema shallow-copies enum/required without dropping valid Structured Output enum values
+	soEnum := []any{"", "the assistant", nil}
+	soReq := []string{"field_a", "field_b"}
+	soClean := sanitizeStructuredOutputSchema(map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"field_a": map[string]any{"type": "string", "enum": soEnum},
+		},
+		"required": soReq,
+	}).(map[string]any)
+
+	outReq := soClean["required"].([]string)
+	outEnum := soClean["properties"].(map[string]any)["field_a"].(map[string]any)["enum"].([]any)
+	if len(outEnum) != 3 || outEnum[0] != "" || outEnum[1] != "the assistant" || outEnum[2] != nil {
+		t.Fatalf("Structured Output enum values must be preserved verbatim, got %#v", outEnum)
+	}
+	outReq[0] = "mutated_req"
+	outEnum[1] = "mutated_enum"
+	if soReq[0] != "field_a" || soEnum[1] != "the assistant" {
+		t.Fatalf("sanitizeStructuredOutputSchema failed to shallow-copy enum/required slices: soReq=%#v soEnum=%#v", soReq, soEnum)
+	}
+}

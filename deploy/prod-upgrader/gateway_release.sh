@@ -25,16 +25,22 @@ case "$release_dir" in
 esac
 GW_PORT=${AGY_GW_PORT:-${GW_PORT:-18890}}
 DASH_PORT=${AGY_DASH_PORT:-${DASH_PORT:-18891}}
+CONTAINER=${AGY_PROD_CONTAINER:-agy-acp-gateway}
 GW_SHA=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["artifacts"]["gateway"])' "$release_dir/manifest.json")
+gw_sha12=$(printf '%.12s' "$GW_SHA")
+built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 image="agy-acp-gateway:gw-$name"
+sha_image="agy-acp-gateway:gw-$gw_sha12"
 rollback_image="agy-acp-gateway:rollback-$name"
+prev_image_id=""
 changed=0
 rollback() {
   result=$?
   if [ "$result" -ne 0 ] && [ "$changed" -eq 1 ]; then
     echo "Release check failed; restoring previous image and gateway binary"
     docker compose stop -t 20 agy-acp-gateway || true
-    docker image tag "$rollback_image" agy-acp-gateway:local
+    restore_ref=${prev_image_id:-$rollback_image}
+    docker image tag "$restore_ref" agy-acp-gateway:local || docker image tag "$rollback_image" agy-acp-gateway:local
     cp -p "$release_dir/previous-gateway" bin/agy-acp-gateway.rollback
     mv bin/agy-acp-gateway.rollback bin/agy-acp-gateway
     docker compose up -d --no-build --force-recreate agy-acp-gateway
@@ -82,6 +88,61 @@ fi
 test -L data/agy/current
 test "$(sha256sum "$release_dir/bin/agy-acp-gateway" | cut -d ' ' -f1)" = "$GW_SHA"
 
+# Capture and pre-tag the live container's image BEFORE building so rollback never depends on a mutable :local tag.
+raw_prev_img=$(docker inspect -f '{{.Image}}' "$CONTAINER" 2>/dev/null || true)
+raw_prev_img=$(printf '%s' "$raw_prev_img" | tr -d '\r\n')
+case "$raw_prev_img" in
+  ""|*" "*|*"="*) prev_image_id="agy-acp-gateway:local" ;;
+  *) prev_image_id=$raw_prev_img ;;
+esac
+prev_gw_sha=""
+if [ -f bin/agy-acp-gateway ]; then
+  prev_gw_sha=$(sha256sum bin/agy-acp-gateway | cut -d ' ' -f1)
+else
+  prev_gw_sha=$(docker exec "$CONTAINER" sha256sum /app/bin/agy-acp-gateway 2>/dev/null | cut -d ' ' -f1 || true)
+fi
+if [ -n "$prev_gw_sha" ]; then
+  prev_sha12=$(printf '%.12s' "$prev_gw_sha")
+else
+  prev_gw_sha="unknown"
+  prev_sha12="unknown"
+fi
+prev_sha_image="agy-acp-gateway:prev-gw-${prev_sha12}"
+docker image tag "$prev_image_id" "$rollback_image"
+docker image tag "$prev_image_id" "$prev_sha_image"
+if [ -f "$release_dir/previous-gateway" ]; then
+  existing_prev_sha12=$(sha256sum "$release_dir/previous-gateway" | cut -d ' ' -f1 | cut -c1-12)
+  if [ -n "$existing_prev_sha12" ] && [ ! -f "$release_dir/previous-gateway.${existing_prev_sha12}" ]; then
+    cp -p "$release_dir/previous-gateway" "$release_dir/previous-gateway.${existing_prev_sha12}"
+  fi
+  if [ -f bin/agy-acp-gateway ] && [ ! -f "$release_dir/previous-gateway.${prev_sha12}" ]; then
+    cp -p bin/agy-acp-gateway "$release_dir/previous-gateway.${prev_sha12}"
+  fi
+fi
+if [ -f bin/agy-acp-gateway ]; then
+  cp -p bin/agy-acp-gateway "$release_dir/previous-gateway"
+fi
+python3 -I - "$release_dir/previous-image.json" "$CONTAINER" "$prev_image_id" "$prev_gw_sha" "$prev_sha12" "$rollback_image" "$prev_sha_image" "$built_at" <<'PY'
+import json, os, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+doc = {
+    "container": sys.argv[2],
+    "image_id": sys.argv[3],
+    "gateway_sha256": sys.argv[4],
+    "gateway_sha12": sys.argv[5],
+    "rollback_tag": sys.argv[6],
+    "prev_gw_tag": sys.argv[7],
+    "recorded_at": sys.argv[8],
+}
+tmp = p.with_name(p.name + f".tmp.{os.getpid()}")
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.fchmod(fd, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+os.replace(tmp, p)
+PY
+
 # Build the image next to the release (agy in the image is only the fallback; the container
 # runs data/agy/current).
 cp -p Dockerfile "$release_dir/Dockerfile"
@@ -93,10 +154,14 @@ else
   echo "missing agy-acp-900k in data/agy/current and bin/" >&2
   exit 1
 fi
-docker build -q -t "$image" "$release_dir" >/dev/null
+docker build -q \
+  --build-arg "AGY_GW_SHA256=$GW_SHA" \
+  --build-arg "AGY_RELEASE_NAME=$name" \
+  --build-arg "AGY_BUILT_AT=$built_at" \
+  -t "$image" \
+  "$release_dir" >/dev/null
+docker image tag "$image" "$sha_image"
 test "$(docker run --rm --network none --entrypoint sha256sum "$image" /app/bin/agy-acp-gateway | cut -d ' ' -f1)" = "$GW_SHA"
-cp -p bin/agy-acp-gateway "$release_dir/previous-gateway"
-docker image tag agy-acp-gateway:local "$rollback_image"
 
 changed=1
 docker compose stop -t 20 agy-acp-gateway

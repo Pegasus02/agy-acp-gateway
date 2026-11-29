@@ -9,6 +9,13 @@ RUN apt-get update \
 COPY bin/agy-acp-900k bin/agy-acp-gateway /app/bin/
 RUN chmod 555 /app/bin/agy-acp-900k && chmod 755 /app/bin/agy-acp-gateway && ln -s /app/bin/agy-acp-900k /usr/local/bin/agy
 
+ARG AGY_GW_SHA256=unknown
+ARG AGY_RELEASE_NAME=manual
+ARG AGY_BUILT_AT=unknown
+LABEL io.agy.gateway.sha256="$AGY_GW_SHA256" \
+      io.agy.gateway.release="$AGY_RELEASE_NAME" \
+      org.opencontainers.image.created="$AGY_BUILT_AT"
+
 # HOME=/data so `agy` login (docker exec) and the gateway's engine share one token + conversation store:
 #   /data/.gemini/antigravity-cli/antigravity-oauth-token
 ENV HOME=/data \
@@ -22,6 +29,11 @@ ENV HOME=/data \
     AGY_STATE_DB=/data/gateway.db \
     AGY_TOS_TRIPPED_FILE=/data/tos-tripped \
     AGY_GW_LOG=/data/logs/gateway.log \
+    AGY_CONV_KEEP_DAYS=4 \
+    AGY_CONV_MAX_MB=1536 \
+    AGY_ACP_LOG_KEEP_DAYS=3 \
+    AGY_ACP_LOG_MAX_MB=64 \
+    AGY_APP_CONV_DIR=off \
     AGY_LISTEN_HOST=0.0.0.0 \
     AGY_GW_PORT=18890 \
     AGY_DASH_PORT=18891

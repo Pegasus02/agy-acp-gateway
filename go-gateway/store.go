@@ -80,6 +80,7 @@ type StateStore struct {
 	tailMissByStep   map[TurnMissKey]string
 	tailMissByFirst  map[string]string
 	pendingSnaps     map[string]SessionSnapshot
+	pendingKnownSids map[string]struct{}
 	snapFlushing     bool
 	snapFlushDone    chan struct{}
 	snapStarted      bool
@@ -135,6 +136,10 @@ func (st *StateStore) Init(dbPath string) {
 	st.cursorMu.Unlock()
 	if st.dbPath == "" {
 		st.mu.Unlock()
+		st.snapMu.Lock()
+		st.pendingSnaps = nil
+		st.pendingKnownSids = nil
+		st.snapMu.Unlock()
 		st.resetCachesOnInit()
 		return
 	}
@@ -440,6 +445,10 @@ func (st *StateStore) Close() {
 	st.committedBlobGen = nil
 	st.committedSnapSeq = nil
 	st.mu.Unlock()
+	st.snapMu.Lock()
+	st.pendingSnaps = nil
+	st.pendingKnownSids = nil
+	st.snapMu.Unlock()
 
 	st.resetCachesOnInit()
 }
@@ -877,7 +886,11 @@ func (st *StateStore) recordCommittedSnapSeqLocked(snap SessionSnapshot) {
 }
 
 func (st *StateStore) writeSnapshotBatch(batch []SessionSnapshot) {
-	if len(batch) == 0 {
+	st.writeSnapshotAndKnownSidsBatch(batch, nil)
+}
+
+func (st *StateStore) writeSnapshotAndKnownSidsBatch(batch []SessionSnapshot, knownSids []string) {
+	if len(batch) == 0 && len(knownSids) == 0 {
 		return
 	}
 	st.mu.Lock()
@@ -885,17 +898,56 @@ func (st *StateStore) writeSnapshotBatch(batch []SessionSnapshot) {
 	if st.db == nil {
 		return
 	}
-	filtered := batch[:0]
-	for _, snap := range batch {
-		if !st.isStaleSnapshotLocked(snap) {
-			filtered = append(filtered, snap)
+	if len(batch) > 0 {
+		filtered := batch[:0]
+		for _, snap := range batch {
+			if !st.isStaleSnapshotLocked(snap) {
+				filtered = append(filtered, snap)
+			}
 		}
+		batch = filtered
 	}
-	batch = filtered
-	if len(batch) == 0 {
+	if len(batch) == 0 && len(knownSids) == 0 {
 		return
 	}
-	if len(batch) == 1 {
+	if len(batch) == 0 {
+		if len(knownSids) == 1 {
+			if res, err := st.db.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, knownSids[0]); err == nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					st.version.Add(1)
+				}
+			} else {
+				LogEvent("STORE_WRITE_ERR", "insert known gateway sid failed", map[string]any{"error": err.Error()})
+			}
+			return
+		}
+		tx, err := st.db.Begin()
+		if err != nil {
+			LogEvent("STORE_WRITE_ERR", "insert known gateway sids begin failed", map[string]any{"error": err.Error()})
+			return
+		}
+		defer tx.Rollback()
+		inserted := false
+		for _, sid := range knownSids {
+			if sid == "" {
+				continue
+			}
+			if res, errE := tx.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, sid); errE == nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					inserted = true
+				}
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			LogEvent("STORE_WRITE_ERR", "insert known gateway sids commit failed", map[string]any{"error": err.Error()})
+			return
+		}
+		if inserted {
+			st.version.Add(1)
+		}
+		return
+	}
+	if len(batch) == 1 && len(knownSids) == 0 {
 		snap := batch[0]
 		if snap.BlobGen > 0 && st.committedBlobGen != nil && st.committedBlobGen[snap.ConvKey] == snap.BlobGen {
 			if res, err := st.db.Exec(updateConversationHotSQL, snapshotHotUpdateArgs(snap)...); err == nil {
@@ -913,7 +965,12 @@ func (st *StateStore) writeSnapshotBatch(batch []SessionSnapshot) {
 		return
 	}
 	defer tx.Rollback()
-	sidSet := make(map[string]struct{}, len(batch))
+	sidSet := make(map[string]struct{}, len(batch)+len(knownSids))
+	for _, sid := range knownSids {
+		if sid != "" {
+			sidSet[strings.ToLower(sid)] = struct{}{}
+		}
+	}
 	for _, snap := range batch {
 		usedHot, err := st.execSnapshotUpsertOrHotLocked(tx, snap)
 		if err != nil {
@@ -994,7 +1051,7 @@ func (st *StateStore) snapshotFlusherLoop(wakeCh, stopCh, doneCh chan struct{}) 
 func (st *StateStore) drainPendingSnapshots() {
 	for {
 		st.snapMu.Lock()
-		if len(st.pendingSnaps) == 0 {
+		if len(st.pendingSnaps) == 0 && len(st.pendingKnownSids) == 0 {
 			st.snapMu.Unlock()
 			return
 		}
@@ -1006,26 +1063,71 @@ func (st *StateStore) drainPendingSnapshots() {
 			}
 			continue
 		}
-		batch := make([]SessionSnapshot, 0, len(st.pendingSnaps))
-		for k, snap := range st.pendingSnaps {
-			batch = append(batch, snap)
-			delete(st.pendingSnaps, k)
+		var batch []SessionSnapshot
+		if len(st.pendingSnaps) > 0 {
+			batch = make([]SessionSnapshot, 0, len(st.pendingSnaps))
+			for k, snap := range st.pendingSnaps {
+				batch = append(batch, snap)
+				delete(st.pendingSnaps, k)
+			}
+		}
+		var knownSids []string
+		if len(st.pendingKnownSids) > 0 {
+			knownSids = make([]string, 0, len(st.pendingKnownSids))
+			for k := range st.pendingKnownSids {
+				knownSids = append(knownSids, k)
+				delete(st.pendingKnownSids, k)
+			}
 		}
 		st.snapFlushing = true
 		flushDone := make(chan struct{})
 		st.snapFlushDone = flushDone
 		st.snapMu.Unlock()
 
-		st.writeSnapshotBatch(batch)
+		st.writeSnapshotAndKnownSidsBatch(batch, knownSids)
 
 		st.snapMu.Lock()
 		st.snapFlushing = false
 		st.snapFlushDone = nil
 		close(flushDone)
-		more := len(st.pendingSnaps) > 0
+		more := len(st.pendingSnaps) > 0 || len(st.pendingKnownSids) > 0
 		st.snapMu.Unlock()
 		if !more {
 			return
+		}
+	}
+}
+
+// EnqueueKnownGatewaySid durably queues sid into known_gateway_sids via the coalesced
+// snapshot flusher without spawning detached goroutines. Safe across Flush and Close.
+func (st *StateStore) EnqueueKnownGatewaySid(sid string) {
+	if st == nil || !st.ready.Load() {
+		return
+	}
+	low := strings.ToLower(strings.TrimSpace(sid))
+	if low == "" {
+		return
+	}
+	st.snapMu.Lock()
+	if !st.ready.Load() {
+		st.snapMu.Unlock()
+		return
+	}
+	if st.pendingKnownSids == nil {
+		st.pendingKnownSids = make(map[string]struct{})
+	}
+	if _, exists := st.pendingKnownSids[low]; exists {
+		st.snapMu.Unlock()
+		return
+	}
+	st.pendingKnownSids[low] = struct{}{}
+	st.startSnapshotFlusherLocked()
+	wakeCh := st.snapWakeCh
+	st.snapMu.Unlock()
+	if wakeCh != nil {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -1036,7 +1138,7 @@ func (st *StateStore) Flush() {
 		st.snapMu.Lock()
 		flushing := st.snapFlushing
 		doneCh := st.snapFlushDone
-		hasMore := len(st.pendingSnaps) > 0
+		hasMore := len(st.pendingSnaps) > 0 || len(st.pendingKnownSids) > 0
 		st.snapMu.Unlock()
 		if !flushing && !hasMore {
 			return
@@ -1801,11 +1903,30 @@ func (st *StateStore) ClearCleanedConversationSid(sid string) {
 	}
 	_, _ = st.db.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, low)
 	_, _ = st.db.Exec(`DELETE FROM ingest_cursor WHERE lower(session_id) = ?`, low)
-	_, _ = st.db.Exec(`UPDATE conversations SET agy_session_id = '' WHERE lower(agy_session_id) = ?`, low)
+	_, _ = st.db.Exec(`UPDATE conversations SET agy_session_id = '', hibernated_parked_json = '' WHERE lower(agy_session_id) = ?`, low)
 	_, _ = st.db.Exec(`DELETE FROM conversation_hot WHERE lower(agy_session_id) = ?`, low)
 	st.committedBlobGen = nil
 	st.committedSnapSeq = nil
 	st.version.Add(1)
+}
+
+func (st *StateStore) clearIngestCursorOnly(sid string) {
+	if sid == "" {
+		return
+	}
+	low := strings.ToLower(sid)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.cursorMu.Lock()
+	if st.cursors != nil {
+		delete(st.cursors, sid)
+		delete(st.cursors, low)
+	}
+	st.cursorMu.Unlock()
+	if st.db == nil {
+		return
+	}
+	_, _ = st.db.Exec(`DELETE FROM ingest_cursor WHERE lower(session_id) = ?`, low)
 }
 
 func (st *StateStore) SyncUsageStepsFromDir(convDir string, gwSids map[string]bool) int {

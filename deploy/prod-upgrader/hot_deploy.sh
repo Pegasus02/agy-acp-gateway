@@ -1,0 +1,134 @@
+#!/bin/sh
+# Stage a verified gateway binary and execute release.sh under the host upgrade lock.
+# By default, launches release.sh detached via setsid/nohup so an active session routed
+# through the gateway itself never disconnects mid-cutover when the container restarts.
+#
+# Usage: hot_deploy.sh [--foreground] <release-name> <candidate-gateway-bin>
+set -eu
+
+foreground=0
+if [ "${1:-}" = "--foreground" ]; then
+  foreground=1
+  shift
+fi
+
+if [ "$#" -ne 2 ]; then
+  echo "usage: $0 [--foreground] <release-name> <candidate-gateway-bin>" >&2
+  exit 2
+fi
+
+name=$1
+cand_bin=$2
+
+case "$name" in
+  ""|.|..|-*|*/*|*[!A-Za-z0-9._-]*)
+    echo "invalid release name: $name" >&2
+    exit 2
+    ;;
+esac
+
+if [ ! -f "$cand_bin" ] || [ ! -s "$cand_bin" ]; then
+  echo "candidate gateway binary not found or empty: $cand_bin" >&2
+  exit 2
+fi
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+if [ -n "${AGY_PROD_ROOT:-}" ]; then
+  ROOT=$(cd "$AGY_PROD_ROOT" && pwd -P)
+else
+  ROOT=$(cd "$here/.." && pwd -P)
+fi
+
+if [ -f "$here/gateway_release.sh" ]; then
+  src_release_sh="$here/gateway_release.sh"
+elif [ -f "$ROOT/upgrader/gateway_release.sh" ]; then
+  src_release_sh="$ROOT/upgrader/gateway_release.sh"
+else
+  echo "missing gateway_release.sh under $here or $ROOT/upgrader" >&2
+  exit 1
+fi
+
+cand_abs=$(cd "$(dirname "$cand_bin")" && pwd -P)/$(basename "$cand_bin")
+
+lock_dir="$ROOT/upgrader/state"
+mkdir -p "$lock_dir"
+chmod 700 "$lock_dir"
+lock_file="$lock_dir/upgrade.lock"
+
+exec 9>>"$lock_file"
+if ! flock -n 9; then
+  echo "another upgrade operation holds $lock_file" >&2
+  exit 1
+fi
+
+release_dir="$ROOT/releases/$name"
+if [ -e "$release_dir" ]; then
+  echo "refusing to overwrite existing release directory: $release_dir" >&2
+  exit 1
+fi
+
+mkdir -p "$release_dir/bin"
+cp -p "$cand_abs" "$release_dir/bin/agy-acp-gateway"
+chmod 0755 "$release_dir/bin/agy-acp-gateway"
+
+gw_sha=$(sha256sum "$release_dir/bin/agy-acp-gateway" | cut -d ' ' -f1)
+cand_manifest="$(dirname "$cand_abs")/manifest.json"
+
+python3 -I - "$release_dir/manifest.json" "$cand_manifest" "$name" "$gw_sha" <<'PY'
+import datetime as dt, json, os, pathlib, sys
+
+dst = pathlib.Path(sys.argv[1])
+src = pathlib.Path(sys.argv[2])
+rel_name = sys.argv[3]
+gw_sha = sys.argv[4]
+
+doc = None
+if src.is_file() and not src.is_symlink():
+    try:
+        loaded = json.loads(src.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("artifacts"), dict) and loaded["artifacts"].get("gateway") == gw_sha:
+            doc = loaded
+    except Exception:
+        doc = None
+
+if doc is None:
+    doc = {
+        "schema": 2,
+        "release": rel_name,
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "artifacts": {"gateway": gw_sha},
+    }
+
+tmp = dst.with_name(dst.name + f".tmp.{os.getpid()}")
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.fchmod(fd, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+os.replace(tmp, dst)
+PY
+
+cp -p "$src_release_sh" "$release_dir/release.sh"
+chmod 0755 "$release_dir/release.sh"
+
+log_file="$lock_dir/release-$name.log"
+(umask 077 && : > "$log_file")
+chmod 0600 "$log_file"
+
+if [ "$foreground" -eq 1 ]; then
+  printf 'staged_dir=%s\nlog_file=%s\nmode=foreground\n' "$release_dir" "$log_file"
+  if sh "$release_dir/release.sh" >>"$log_file" 2>&1; then
+    exit 0
+  fi
+  rc=$?
+  cat "$log_file" >&2 || true
+  exit "$rc"
+fi
+
+if command -v setsid >/dev/null 2>&1; then
+  setsid nohup sh "$release_dir/release.sh" >>"$log_file" 2>&1 </dev/null &
+else
+  nohup sh "$release_dir/release.sh" >>"$log_file" 2>&1 </dev/null &
+fi
+bg_pid=$!
+printf 'staged_dir=%s\nlog_file=%s\npid=%s\nmode=detached\n' "$release_dir" "$log_file" "$bg_pid"
