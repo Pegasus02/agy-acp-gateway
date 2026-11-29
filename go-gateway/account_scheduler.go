@@ -989,7 +989,32 @@ func (am *AccountManager) RecordAccountFailoverOut(accountID string) {
 	am.healthMu.Unlock()
 }
 
+// isRegionEligibilityError identifies non-ToS regional/location eligibility check failures from agy
+// (e.g. "Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.").
+// These indicate quota/eligibility probing is unavailable from the current egress location (quota unknown),
+// NOT a ToS ban or OAuth credential failure.
+func isRegionEligibilityError(errMsg string) bool {
+	low := strings.ToLower(strings.TrimSpace(errMsg))
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, "not currently available in your location") ||
+		strings.Contains(low, "not available in your location") ||
+		strings.Contains(low, "location is not supported") ||
+		strings.Contains(low, "region is not supported") {
+		return true
+	}
+	if strings.Contains(low, "eligibility check failed") &&
+		(strings.Contains(low, "location") || strings.Contains(low, "region") || strings.Contains(low, "country")) {
+		return true
+	}
+	return false
+}
+
 func isToSOrBanError(statusCode int, errType, errMsg string) bool {
+	if isRegionEligibilityError(errMsg) {
+		return false
+	}
 	low := strings.ToLower(errType + " " + errMsg)
 	for _, needle := range []string{
 		"tos_circuit_breaker",
@@ -1030,6 +1055,9 @@ func isToSOrBanError(statusCode int, errType, errMsg string) bool {
 }
 
 func isAuthErrorMessage(errMsg string) bool {
+	if isRegionEligibilityError(errMsg) {
+		return false
+	}
 	low := strings.ToLower(errMsg)
 	for _, needle := range []string{
 		"authentication required",
@@ -1058,6 +1086,9 @@ func isAuthErrorMessage(errMsg string) bool {
 }
 
 func isAccountAuthFailure(statusCode int, errType, errMsg string) bool {
+	if isRegionEligibilityError(errMsg) {
+		return false
+	}
 	if statusCode == http.StatusUnauthorized {
 		return true
 	}
@@ -1208,6 +1239,13 @@ func (am *AccountManager) RecordAccountOutcome(accountID, canonicalModelID strin
 	if statusCode == http.StatusBadRequest || statusCode == http.StatusNotFound ||
 		statusCode == http.StatusRequestEntityTooLarge || statusCode == http.StatusUnprocessableEntity ||
 		statusCode == 499 {
+		am.healthMu.Unlock()
+		return
+	}
+
+	// Regional/location eligibility errors mean quota/eligibility probing is unavailable from this egress
+	// region (quota unknown), not a ToS ban, OAuth failure, or routing outage.
+	if isRegionEligibilityError(errMsg) {
 		am.healthMu.Unlock()
 		return
 	}
@@ -1400,6 +1438,9 @@ func (am *AccountManager) RecordQuotaSyncOutcome(accountID, errMsg string) {
 	}
 	acc, ok := am.GetAccount(id)
 	if !ok || !acc.Enabled {
+		return
+	}
+	if isRegionEligibilityError(raw) {
 		return
 	}
 	isVerify := isVerificationRequiredError("", raw)
