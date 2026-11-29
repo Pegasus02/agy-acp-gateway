@@ -14,5 +14,6 @@ cp "$root/tools/agy_extra_patch.py" "$root/tools/agy_media_strict_check.py" "$ou
 cp "$root/third_party/agy-context-unlock/agy-patch.py" "$root/third_party/agy-context-unlock/LICENSE" "$out/upgrader/third_party/agy-context-unlock/"
 cp "$here"/systemd/* "$out/systemd/"
 cp "$here/install.sh" "$out/"
+chmod 0755 "$out/install.sh"
 (cd "$out" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 echo "bundle ready: $out"

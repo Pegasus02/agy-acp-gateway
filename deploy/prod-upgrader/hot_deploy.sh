@@ -1,7 +1,9 @@
 #!/bin/sh
 # Stage a verified gateway binary and execute release.sh under the host upgrade lock.
-# By default, launches release.sh detached via setsid/nohup so an active session routed
-# through the gateway itself never disconnects mid-cutover when the container restarts.
+# By default, launches release.sh in an isolated transient systemd-run service unit
+# (with FD 9 upgrade.lock handoff) when running as root on a systemd host, or falls
+# back to setsid/nohup detached execution so an active session routed through the
+# gateway itself never disconnects mid-cutover when the container restarts.
 #
 # Usage: hot_deploy.sh [--foreground] <release-name> <candidate-gateway-bin>
 set -eu
@@ -67,6 +69,26 @@ if [ -e "$release_dir" ]; then
   exit 1
 fi
 
+use_systemd=0
+if [ "$foreground" -eq 0 ]; then
+  if [ "${AGY_HOT_DEPLOY_NO_SYSTEMD:-0}" = "1" ]; then
+    use_systemd=0
+  elif [ "${AGY_HOT_DEPLOY_FORCE_SYSTEMD:-0}" = "1" ]; then
+    if ! command -v systemd-run >/dev/null 2>&1; then
+      echo "AGY_HOT_DEPLOY_FORCE_SYSTEMD=1 requires systemd-run in PATH" >&2
+      exit 1
+    fi
+    use_systemd=1
+  elif [ "$(id -u)" -eq 0 ] \
+    && [ -d "${AGY_SYSTEMD_RUN_DIR:-/run/systemd/system}" ] \
+    && command -v systemd-run >/dev/null 2>&1 \
+    && systemd-run --version >/dev/null 2>&1; then
+    use_systemd=1
+  else
+    use_systemd=0
+  fi
+fi
+
 mkdir -p "$release_dir/bin"
 cp -p "$cand_abs" "$release_dir/bin/agy-acp-gateway"
 chmod 0755 "$release_dir/bin/agy-acp-gateway"
@@ -117,18 +139,53 @@ chmod 0600 "$log_file"
 
 if [ "$foreground" -eq 1 ]; then
   printf 'staged_dir=%s\nlog_file=%s\nmode=foreground\n' "$release_dir" "$log_file"
-  if sh "$release_dir/release.sh" >>"$log_file" 2>&1; then
+  rc=0
+  /bin/sh "$release_dir/release.sh" >>"$log_file" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
     exit 0
   fi
-  rc=$?
   cat "$log_file" >&2 || true
   exit "$rc"
 fi
 
+if [ "$use_systemd" -eq 1 ]; then
+  unit_slug=$(printf '%.160s' "$name")
+  unit_name="agy-hotdeploy-${unit_slug}-$$"
+  exec 9>&-
+  set -- \
+    --quiet \
+    --no-ask-password \
+    --collect \
+    --unit="$unit_name" \
+    --working-directory="$ROOT" \
+    -p "StandardOutput=append:$log_file" \
+    -p "StandardError=append:$log_file" \
+    --setenv="AGY_PROD_ROOT=$ROOT"
+  if [ -n "${AGY_GW_PORT:-}" ]; then
+    set -- "$@" --setenv="AGY_GW_PORT=$AGY_GW_PORT"
+  fi
+  if [ -n "${AGY_DASH_PORT:-}" ]; then
+    set -- "$@" --setenv="AGY_DASH_PORT=$AGY_DASH_PORT"
+  fi
+  if [ -n "${AGY_PROD_CONTAINER:-}" ]; then
+    set -- "$@" --setenv="AGY_PROD_CONTAINER=$AGY_PROD_CONTAINER"
+  fi
+  if [ -n "${PATH:-}" ]; then
+    set -- "$@" --setenv="PATH=$PATH"
+  fi
+  set -- "$@" \
+    /bin/sh -c 'exec 9>>"$1"; if ! flock -n 9; then printf "%s\n" NOT_STARTED >"$3"; echo "another upgrade operation holds $1" >&2; exit 1; fi; exec /bin/sh "$2"' \
+    sh "$lock_file" "$release_dir/release.sh" "$release_dir/result"
+  systemd-run "$@" >/dev/null
+  printf 'staged_dir=%s\nlog_file=%s\nunit=%s\nmode=systemd-run\n' "$release_dir" "$log_file" "$unit_name"
+  exit 0
+fi
+
 if command -v setsid >/dev/null 2>&1; then
-  setsid nohup sh "$release_dir/release.sh" >>"$log_file" 2>&1 </dev/null &
+  setsid nohup /bin/sh "$release_dir/release.sh" >>"$log_file" 2>&1 </dev/null &
 else
-  nohup sh "$release_dir/release.sh" >>"$log_file" 2>&1 </dev/null &
+  nohup /bin/sh "$release_dir/release.sh" >>"$log_file" 2>&1 </dev/null &
 fi
 bg_pid=$!
+exec 9>&-
 printf 'staged_dir=%s\nlog_file=%s\npid=%s\nmode=detached\n' "$release_dir" "$log_file" "$bg_pid"

@@ -1137,6 +1137,9 @@ func isBenignCloseSessionErr(err error) bool {
 	if err == nil {
 		return true
 	}
+	if isSessionNotFoundRPCError(err) {
+		return true
+	}
 	low := strings.ToLower(err.Error())
 	return strings.Contains(low, "not found") ||
 		strings.Contains(low, "unknown session") ||

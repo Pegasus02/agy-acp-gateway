@@ -21,7 +21,6 @@ import (
 	"syscall"
 	"time"
 
-	gwcfg "agy-acp-gateway-go/internal/config"
 	"agy-acp-gateway-go/internal/protocol"
 	"agy-acp-gateway-go/internal/session"
 )
@@ -1690,6 +1689,30 @@ func parseAcpRPCError(err error) (code int, msg string, ok bool) {
 	return 0, rpcErr.Raw, true
 }
 
+func hasSessionNotFoundMarker(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "resource not found") ||
+		strings.Contains(low, "session not found") ||
+		strings.Contains(low, "unknown session") ||
+		strings.Contains(low, "no such session") ||
+		strings.Contains(low, "session does not exist")
+}
+
+func isSessionNotFoundRPCError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if code, msg, isRpc := parseAcpRPCError(err); isRpc {
+		if code == -32002 || hasSessionNotFoundMarker(msg) {
+			return true
+		}
+	}
+	return hasSessionNotFoundMarker(err.Error())
+}
+
 var transientAuthRetryBackoff = 1500 * time.Millisecond
 
 func isPermanentAuthUpstreamErr(raw string) bool {
@@ -1794,27 +1817,17 @@ func isTransientMidSessionAuthErr(err error) bool {
 
 var (
 	// P3-2: Split flat PromptIdleTimeout into pre-first-chunk (default 360s for >200K-300K Neon TTFT,
-	// #1762) and post-chunk stream idle (default 180s to catch mid-stream/post-reply SSE hangs #1914/#1916).
-	// Parked tool waits stay governed by PromptIdleTimeout / parked TTL, not stream idle.
-	PromptFirstChunkTimeout = parsePosSecEnv("AGY_PROMPT_FIRST_CHUNK_TIMEOUT_SEC", 360)
-	PromptStreamIdleTimeout = parsePosSecEnv("AGY_PROMPT_STREAM_IDLE_TIMEOUT_SEC", 180)
+	// #1762), thought-only silence (default 480s so silent large functionCall JSON generation does not
+	// false-positive stream_idle), and post-chunk stream idle (default 180s to catch mid-stream/post-reply
+	// SSE hangs #1914/#1916). Parked tool waits stay governed by PromptIdleTimeout / parked TTL.
+	PromptFirstChunkTimeout  = bootSnap.PromptFirstChunkTimeout
+	PromptThoughtIdleTimeout = bootSnap.PromptThoughtIdleTimeout
+	PromptStreamIdleTimeout  = bootSnap.PromptStreamIdleTimeout
 	// P3-7: Abort runaway carriage-return ('\r') delta loops (#1849) past 4096 consecutive bytes.
 	RunawayCRMaxConsecutive = parseNonNegIntEnv("AGY_RUNAWAY_CR_MAX_CONSECUTIVE", 4096)
 	// P3-2 (#1882/#1877): Fast-abort blind unexpected EOF / keep-alive retry loops on first-turn/probe.
 	EofLoopFastAbortAttempts = parseNonNegIntEnv("AGY_EOF_RETRY_FAST_ABORT_ATTEMPTS", 3)
 )
-
-func parsePosSecEnv(name string, defSec int) time.Duration {
-	raw := strings.TrimSpace(gwcfg.EnvStr(name, ""))
-	if raw == "" {
-		return time.Duration(defSec) * time.Second
-	}
-	v, err := strconv.Atoi(raw)
-	if err != nil || v <= 0 {
-		return time.Duration(defSec) * time.Second
-	}
-	return time.Duration(v) * time.Second
-}
 
 func effectivePromptSplitTimeouts(idleTO time.Duration) (firstChunkTO, streamIdleTO time.Duration) {
 	firstChunkTO = PromptFirstChunkTimeout
@@ -1834,6 +1847,18 @@ func effectivePromptSplitTimeouts(idleTO time.Duration) (firstChunkTO, streamIdl
 		}
 	}
 	return firstChunkTO, streamIdleTO
+}
+
+func effectivePromptPhaseTimeouts(idleTO time.Duration) (firstChunkTO, thoughtIdleTO, streamIdleTO time.Duration) {
+	firstChunkTO, streamIdleTO = effectivePromptSplitTimeouts(idleTO)
+	thoughtIdleTO = PromptThoughtIdleTimeout
+	if thoughtIdleTO <= 0 {
+		thoughtIdleTO = 480 * time.Second
+	}
+	if idleTO > 0 && thoughtIdleTO > idleTO {
+		thoughtIdleTO = idleTO
+	}
+	return firstChunkTO, thoughtIdleTO, streamIdleTO
 }
 
 func effectiveRunawayCRMaxConsecutive() int {
@@ -2292,12 +2317,15 @@ func isNonTransientOrFatalUpstreamErr(err error) bool {
 		isBenignCloseSessionErr(err) {
 		return true
 	}
+	if isSessionNotFoundRPCError(err) {
+		return true
+	}
 	if isTransientMidSessionAuthErr(err) {
 		return false
 	}
 	if code, msg, isRpc := parseAcpRPCError(err); isRpc {
 		switch code {
-		case 400, 401, 403, -32600, -32601, -32602, -32700:
+		case 400, 401, 403, -32002, -32600, -32601, -32602, -32700:
 			return true
 		}
 		trimMsg := strings.TrimSpace(strings.ToLower(msg))
@@ -2799,11 +2827,8 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 		if maxDur < idleTO {
 			maxDur = idleTO
 		}
-		firstChunkTO, streamIdleTO := effectivePromptSplitTimeouts(idleTO)
-		wakeCap := streamIdleTO
-		if firstChunkTO < wakeCap {
-			wakeCap = firstChunkTO
-		}
+		firstChunkTO, thoughtIdleTO, streamIdleTO := effectivePromptPhaseTimeouts(idleTO)
+		wakeCap := min(streamIdleTO, firstChunkTO, thoughtIdleTO)
 		outboundPromptBlocks := promptBlocks
 		if s.activeEngineAgentMode() == AgentModeDefault {
 			outboundPromptBlocks = escapeAcpPromptBlocksForDefaultAgent(promptBlocks)
@@ -2831,6 +2856,10 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 				resolved := curTurn.resolved
 				firstAt := curTurn.firstChunk
 				createdAt := curTurn.createdAt
+				firstThoughtAt := curTurn.firstThoughtAt
+				lastThoughtAt := curTurn.lastThoughtAt
+				firstTextAt := curTurn.firstTextAt
+				hasToolCalls := len(curTurn.toolCalls) > 0
 				curTurn.mu.Unlock()
 				if resolved {
 					return promptIdlePhase{
@@ -2847,10 +2876,26 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 						wakeCap:   wakeCap,
 					}
 				}
+				if !firstThoughtAt.IsZero() && firstTextAt.IsZero() && !hasToolCalls {
+					thoughtSince := lastThoughtAt
+					if thoughtSince.Before(firstAt) {
+						thoughtSince = firstAt
+					}
+					return promptIdlePhase{
+						timeout:   thoughtIdleTO,
+						phaseName: "thought_idle",
+						since:     thoughtSince,
+						wakeCap:   wakeCap,
+					}
+				}
+				streamSince := firstAt
+				if firstTextAt.After(streamSince) {
+					streamSince = firstTextAt
+				}
 				return promptIdlePhase{
 					timeout:   streamIdleTO,
 					phaseName: "stream_idle",
-					since:     firstAt,
+					since:     streamSince,
 					wakeCap:   wakeCap,
 				}
 			}
@@ -2970,6 +3015,12 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 		if err != nil {
 			if !staleOwner {
 				if strings.Contains(err.Error(), "timed out") {
+					turn.mu.Lock()
+					visLen := turn.visibleTextLenLocked()
+					turn.mu.Unlock()
+					if visLen > 0 {
+						s.markPostTextCancelRollover(sid, visLen, "prompt_timeout_cancel")
+					}
 					s.engine().CancelSession(sid)
 				}
 				s.promotePendingTierIfIdle()
@@ -4740,6 +4791,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	}
 
 	var toolNotice string
+	retriedSessionNotFound := false
 	s.setAdmitContext(ctx)
 	defer s.setAdmitContext(nil)
 	if isRollover {
@@ -4850,12 +4902,14 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 		}
 		if strippedHibernatedAsst {
 			s.mu.Lock()
-			if s.MessageCount > 1 {
-				s.MessageCount--
-			}
-			s.lastTurnAssistant = false
-			if s.MessageCount <= len(messages) {
-				s.cancelledHistoryFp = computeMessagesSliceFingerprint(messages[:s.MessageCount])
+			if s.MessageCount > 0 {
+				if s.MessageCount > 1 {
+					s.MessageCount--
+				}
+				s.lastTurnAssistant = false
+				if s.MessageCount <= len(messages) {
+					s.cancelledHistoryFp = computeMessagesSliceFingerprint(messages[:s.MessageCount])
+				}
 			}
 			s.mu.Unlock()
 		} else if matchedHibParkedTool {
@@ -4879,61 +4933,104 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 			preSelSid, preSelModel, preSelTier := s.SessionID, s.ModelID, s.ThoughtLevel
 			s.mu.Unlock()
 			if err := s.applyModelSelection(*effSel); err != nil {
-				sameModelSwitch := effSel.Model != nil && effSel.Model.ID == preSelModel && preSelModel != ""
-				if sameModelSwitch {
+				if isSessionNotFoundRPCError(err) {
+					if preSelSid != "" {
+						s.engine().UnregisterSession(preSelSid)
+					}
+					freshTier := thoughtLevel
+					if effSel.Tier != "" {
+						freshTier = effSel.Tier
+					}
 					s.mu.Lock()
-					if s.SessionID == preSelSid && s.ModelID == "" {
-						s.ModelID = preSelModel
-						s.ThoughtLevel = preSelTier
-					}
+					s.SessionID = ""
+					s.HibernatedSessionID = ""
+					s.clearHibernatedParkedCallsLocked()
+					s.ForceRolloverNext = false
+					s.ForceRolloverReason = ""
+					s.MessageCount = 0
+					s.lastTurnAssistant = false
+					s.HistoryFingerprint = ""
+					s.cancelledHistoryFp = ""
+					s.LastWakeMethod = ""
+					s.clearCapacityFallbackLocked(true)
+					s.highTierZeroCacheStreak = 0
+					s.CompactionRollovers++
+					s.syncPhaseLocked()
 					s.mu.Unlock()
-				}
-				if startedProbe && sameModelSwitch && sel != nil && !sel.ExplicitTier {
-					rearmTier := probeFromTier
-					if rearmTier == "" {
-						rearmTier = preSelTier
-					}
-					rearmReason := prevFbReason
-					if rearmReason == "" {
-						rearmReason = "capacity_429"
-					}
-					var strikes int
-					var cd time.Duration
-					s.mu.Lock()
-					if s.SessionID == preSelSid {
-						strikes, cd = s.armCapacityFallbackLocked(preSelSid, rearmTier, rearmReason, capacityFallbackNow())
-					}
-					s.mu.Unlock()
-					thoughtLevel = preSelTier
-					LogEvent("CAPACITY_TIER_SWITCH_SKIPPED", "Failed recovery probe tier switch; re-arming backoff on fallback tier", map[string]any{
-						"convKey":     s.ConvKey,
-						"sessionId":   preSelSid,
-						"model":       preSelModel,
-						"currentTier": preSelTier,
-						"targetTier":  effSel.Tier,
-						"rearmedTier": rearmTier,
-						"probeFailed": true,
-						"strikes":     strikes,
-						"cooldownSec": int(cd.Seconds()),
-						"error":       err.Error(),
+					s.setDesiredSelection(*effSel)
+					LogEvent("WARM_SESSION_NOT_FOUND_ROLLOVER", "Warm session disappeared upstream during config switch; rolling over to fresh ACP session", map[string]any{
+						"convKey":      s.ConvKey,
+						"oldSessionId": preSelSid,
+						"phase":        "set_config_option",
+						"error":        redactSecretsInString(truncateRunes(err.Error(), 240)),
 					})
-				} else if stickyFallback && sameModelSwitch && sel != nil && !sel.ExplicitTier {
-					s.mu.Lock()
-					if s.SessionID == preSelSid {
-						s.clearCapacityFallbackLocked(true)
+					if openErr := s.openFreshSession(toolsCatalog, freshTier); openErr != nil {
+						return TurnResult{}, openErr
 					}
-					s.mu.Unlock()
-					thoughtLevel = preSelTier
-					LogEvent("CAPACITY_TIER_SWITCH_SKIPPED", "Failed sticky fallback tier switch; continuing on current tier", map[string]any{
-						"convKey":     s.ConvKey,
-						"sessionId":   preSelSid,
-						"model":       preSelModel,
-						"currentTier": preSelTier,
-						"targetTier":  effSel.Tier,
-						"error":       err.Error(),
-					})
+					thoughtLevel = freshTier
+					toolNotice = ""
+					isRollover = true
+					retriedSessionNotFound = true
+					if rolloverReason == "" {
+						rolloverReason = "rollover_session_not_found"
+					}
 				} else {
-					return TurnResult{}, err
+					sameModelSwitch := effSel.Model != nil && effSel.Model.ID == preSelModel && preSelModel != ""
+					if sameModelSwitch {
+						s.mu.Lock()
+						if s.SessionID == preSelSid && s.ModelID == "" {
+							s.ModelID = preSelModel
+							s.ThoughtLevel = preSelTier
+						}
+						s.mu.Unlock()
+					}
+					if startedProbe && sameModelSwitch && sel != nil && !sel.ExplicitTier {
+						rearmTier := probeFromTier
+						if rearmTier == "" {
+							rearmTier = preSelTier
+						}
+						rearmReason := prevFbReason
+						if rearmReason == "" {
+							rearmReason = "capacity_429"
+						}
+						var strikes int
+						var cd time.Duration
+						s.mu.Lock()
+						if s.SessionID == preSelSid {
+							strikes, cd = s.armCapacityFallbackLocked(preSelSid, rearmTier, rearmReason, capacityFallbackNow())
+						}
+						s.mu.Unlock()
+						thoughtLevel = preSelTier
+						LogEvent("CAPACITY_TIER_SWITCH_SKIPPED", "Failed recovery probe tier switch; re-arming backoff on fallback tier", map[string]any{
+							"convKey":     s.ConvKey,
+							"sessionId":   preSelSid,
+							"model":       preSelModel,
+							"currentTier": preSelTier,
+							"targetTier":  effSel.Tier,
+							"rearmedTier": rearmTier,
+							"probeFailed": true,
+							"strikes":     strikes,
+							"cooldownSec": int(cd.Seconds()),
+							"error":       err.Error(),
+						})
+					} else if stickyFallback && sameModelSwitch && sel != nil && !sel.ExplicitTier {
+						s.mu.Lock()
+						if s.SessionID == preSelSid {
+							s.clearCapacityFallbackLocked(true)
+						}
+						s.mu.Unlock()
+						thoughtLevel = preSelTier
+						LogEvent("CAPACITY_TIER_SWITCH_SKIPPED", "Failed sticky fallback tier switch; continuing on current tier", map[string]any{
+							"convKey":     s.ConvKey,
+							"sessionId":   preSelSid,
+							"model":       preSelModel,
+							"currentTier": preSelTier,
+							"targetTier":  effSel.Tier,
+							"error":       err.Error(),
+						})
+					} else {
+						return TurnResult{}, err
+					}
 				}
 			}
 		}
@@ -4952,6 +5049,10 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	wakeMethod := s.LastWakeMethod
 	s.LastWakeMethod = ""
 	s.mu.Unlock()
+	hibFallbackRollover := hibBeforeBoot != "" && sid != "" && sid != hibBeforeBoot && msgCnt == 0
+	if hibFallbackRollover && rolloverReason == "" {
+		rolloverReason = "rollover_hibernated_not_found"
+	}
 	isMidColdStart := msgCnt == 0 && len(messages) > 2
 	var unseen []map[string]any
 	if msgCnt < len(messages) {
@@ -4963,7 +5064,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	curSys := s.SystemText
 	s.mu.Unlock()
 	curModelInfo := ModelOrDefault(curModel)
-	postUseRollover := isRollover || rolledOverFromParked || isMidColdStart
+	postUseRollover := isRollover || rolledOverFromParked || hibFallbackRollover || isMidColdStart
 	if msgCnt != prePlan.msgCnt || postUseRollover != prePlan.useRollover || curModelInfo.ID != prePlan.curModel {
 		rawPromptBlocks, mmErr = resolveAndBuildPromptBlocks(promptBuildCtx, GlobalImageFetcher, unseen, postUseRollover, messages, curModelInfo.TranscriptChars, curModelInfo)
 		if mmErr != nil {
@@ -4991,11 +5092,11 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 		promptBlocks = s.Codec.EncodePromptBlocks(rawPromptBlocks)
 	}
 	mode := "cold_start"
-	if isRollover || rolledOverFromParked {
+	if isRollover || rolledOverFromParked || hibFallbackRollover {
 		mode = "compaction_rollover"
 	} else if wakeMethod != "" {
 		mode = "resumed_delta"
-	} else if reuses > 0 {
+	} else if msgCnt > 0 && reuses > 0 {
 		mode = "sticky_delta"
 	}
 
@@ -5099,6 +5200,91 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 				Text:       "⚠ Agent execution terminated due to error: " + det,
 			}
 			err = nil
+		}
+	}
+
+	if err != nil && !retriedSessionNotFound && isSessionNotFoundRPCError(err) &&
+		res.EmittedDeltas == 0 && firstDeltaNs.Load() == 0 && len(res.ToolCalls) == 0 && ctx.Err() == nil {
+		retriedSessionNotFound = true
+		deadSid := sid
+		if deadSid != "" {
+			s.engine().UnregisterSession(deadSid)
+		}
+		freshTier := curTier
+		if effSel != nil && effSel.Tier != "" {
+			freshTier = effSel.Tier
+		}
+		if freshTier == "" {
+			freshTier = thoughtLevel
+		}
+		s.mu.Lock()
+		s.SessionID = ""
+		s.HibernatedSessionID = ""
+		s.clearHibernatedParkedCallsLocked()
+		s.ForceRolloverNext = false
+		s.ForceRolloverReason = ""
+		s.MessageCount = 0
+		s.lastTurnAssistant = false
+		s.HistoryFingerprint = ""
+		s.cancelledHistoryFp = ""
+		s.LastWakeMethod = ""
+		s.clearCapacityFallbackLocked(true)
+		s.highTierZeroCacheStreak = 0
+		s.CompactionRollovers++
+		s.syncPhaseLocked()
+		s.mu.Unlock()
+		if effSel != nil {
+			s.setDesiredSelection(*effSel)
+		}
+		LogEvent("WARM_SESSION_NOT_FOUND_ROLLOVER", "Warm session disappeared upstream on session/prompt; rolling over to fresh ACP session", map[string]any{
+			"convKey":      s.ConvKey,
+			"oldSessionId": deadSid,
+			"phase":        "session/prompt",
+			"error":        redactSecretsInString(truncateRunes(err.Error(), 240)),
+		})
+		if openErr := s.openFreshSession(toolsCatalog, freshTier); openErr == nil {
+			s.mu.Lock()
+			newSid := s.SessionID
+			curModel, curTier = s.ModelID, s.ThoughtLevel
+			curModelInfo = ModelOrDefault(curModel)
+			transcriptCap = curModelInfo.TranscriptChars
+			msgCnt = 0
+			s.mu.Unlock()
+			retryBlocks, rbErr := resolveAndBuildPromptBlocks(ctx, GlobalImageFetcher, messages, true, messages, transcriptCap, curModelInfo)
+			if rbErr != nil {
+				return TurnResult{}, rbErr
+			}
+			if tailDirective != "" {
+				retryBlocks = appendTurnDirectiveToPromptBlocks(retryBlocks, tailDirective)
+			}
+			if s.Codec != nil {
+				retryBlocks = s.Codec.EncodePromptBlocks(retryBlocks)
+			}
+			retryMode := "compaction_rollover"
+			retryReason := "rollover_session_not_found"
+			retryCtx := withTurnDetachMeta(ctx, &turnDetachMeta{
+				sid:                    newSid,
+				mode:                   retryMode,
+				rolloverReason:         retryReason,
+				turnStart:              turnStart,
+				msgCount:               len(messages),
+				priorMsgCount:          0,
+				firstUserFp:            currentFirstFp,
+				cancelledHistFpFn:      lazyHistFp,
+				isCompactionReq:        isCompactionReq,
+				isStandaloneCompaction: isStandaloneComp,
+			})
+			retryRes, retryErr := s.executePromptOrParkWithRetry(retryCtx, retryBlocks, onDelta, 0)
+			res = retryRes
+			err = retryErr
+			sid = newSid
+			promptBlocks = retryBlocks
+			if retryErr == nil {
+				mode = retryMode
+				rolloverReason = retryReason
+			}
+		} else {
+			err = openErr
 		}
 	}
 

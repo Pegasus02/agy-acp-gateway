@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSnapshotReloadAndImmutability(t *testing.T) {
@@ -76,5 +77,41 @@ func TestSecretRedactionAndOpenPrivateLog(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0600 {
 		t.Fatalf("expected 0600 permissions, got %#o", info.Mode().Perm())
+	}
+}
+
+func TestPromptSplitAndThoughtIdleTimeoutDefaultsAndOverrides(t *testing.T) {
+	t.Cleanup(func() { Reload() })
+	t.Setenv("AGY_PROMPT_FIRST_CHUNK_TIMEOUT_SEC", "")
+	t.Setenv("AGY_PROMPT_THOUGHT_IDLE_TIMEOUT_SEC", "")
+	t.Setenv("AGY_PROMPT_STREAM_IDLE_TIMEOUT_SEC", "")
+
+	defSnap := Reload()
+	if defSnap.PromptFirstChunkTimeout != 360*time.Second ||
+		defSnap.PromptThoughtIdleTimeout != 480*time.Second ||
+		defSnap.PromptStreamIdleTimeout != 180*time.Second {
+		t.Fatalf("unexpected default split timeouts: first=%v thought=%v stream=%v",
+			defSnap.PromptFirstChunkTimeout, defSnap.PromptThoughtIdleTimeout, defSnap.PromptStreamIdleTimeout)
+	}
+
+	// Raising AGY_PROMPT_FIRST_CHUNK_TIMEOUT_SEC above 480 lifts default PromptThoughtIdleTimeout to match.
+	t.Setenv("AGY_PROMPT_FIRST_CHUNK_TIMEOUT_SEC", "600")
+	liftedSnap := Reload()
+	if liftedSnap.PromptFirstChunkTimeout != 600*time.Second ||
+		liftedSnap.PromptThoughtIdleTimeout != 600*time.Second ||
+		liftedSnap.PromptStreamIdleTimeout != 180*time.Second {
+		t.Fatalf("expected firstChunk=600s to lift default thoughtIdle to 600s, got first=%v thought=%v stream=%v",
+			liftedSnap.PromptFirstChunkTimeout, liftedSnap.PromptThoughtIdleTimeout, liftedSnap.PromptStreamIdleTimeout)
+	}
+
+	// Explicit AGY_PROMPT_THOUGHT_IDLE_TIMEOUT_SEC overrides the derived default in both directions.
+	t.Setenv("AGY_PROMPT_THOUGHT_IDLE_TIMEOUT_SEC", "240")
+	t.Setenv("AGY_PROMPT_STREAM_IDLE_TIMEOUT_SEC", "95")
+	explicitSnap := Reload()
+	if explicitSnap.PromptFirstChunkTimeout != 600*time.Second ||
+		explicitSnap.PromptThoughtIdleTimeout != 240*time.Second ||
+		explicitSnap.PromptStreamIdleTimeout != 95*time.Second {
+		t.Fatalf("unexpected explicit split timeouts: first=%v thought=%v stream=%v",
+			explicitSnap.PromptFirstChunkTimeout, explicitSnap.PromptThoughtIdleTimeout, explicitSnap.PromptStreamIdleTimeout)
 	}
 }

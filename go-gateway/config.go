@@ -554,6 +554,9 @@ func initConfig() {
 	MaxConcurrentPrompts = s.MaxConcurrentPrompts
 	PromptIdleTimeout = s.PromptIdleTimeout
 	PromptMaxDuration = s.PromptMaxDuration
+	PromptFirstChunkTimeout = s.PromptFirstChunkTimeout
+	PromptThoughtIdleTimeout = s.PromptThoughtIdleTimeout
+	PromptStreamIdleTimeout = s.PromptStreamIdleTimeout
 	IdleWorkerTtl = s.IdleWorkerTtl
 	ParkedTtl = s.ParkedTtl
 	MaxToolRelays = s.MaxToolRelays

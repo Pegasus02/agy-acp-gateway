@@ -2490,7 +2490,7 @@ func (s *AcpProjectSession) ensureBooted(toolsCatalog []ToolDef, thoughtLevel st
 				return nil
 			}
 			var msErr *ModelSwitchError
-			if errors.As(err, &msErr) {
+			if errors.As(err, &msErr) && !isSessionNotFoundRPCError(err) {
 				s.mu.Lock()
 				if s.SessionID == "" {
 					s.HibernatedSessionID = hibSid
@@ -2504,11 +2504,19 @@ func (s *AcpProjectSession) ensureBooted(toolsCatalog []ToolDef, thoughtLevel st
 			s.mu.Lock()
 			s.HibernatedSessionID = ""
 			s.clearHibernatedParkedCallsLocked()
+			s.LastWakeMethod = ""
 			s.MessageCount = 0
 			s.lastTurnAssistant = false
 			s.HistoryFingerprint = ""
 			s.cancelledHistoryFp = ""
+			s.CompactionRollovers++
 			s.mu.Unlock()
+			LogEvent("HIBERNATED_RESUME_ROLLOVER", "Hibernated session resume failed; rolling over to fresh ACP session", map[string]any{
+				"convKey":      s.ConvKey,
+				"oldSessionId": hibSid,
+				"notFound":     isSessionNotFoundRPCError(err),
+				"error":        redactSecretsInString(truncateRunes(err.Error(), 240)),
+			})
 		}
 		return s.openFreshSession(toolsCatalog, thoughtLevel)
 	}
@@ -2549,7 +2557,7 @@ func (s *AcpProjectSession) buildAppendSystemPromptWithText(toolsCatalog []ToolD
 		}
 		toolMappingSummary = strings.Join(lines, "\n")
 	} else {
-		toolMappingSummary = "No external workspace tools are attached. You may use the built-in `search_web` tool whenever web search is helpful."
+		toolMappingSummary = "No external workspace tools are attached; answer directly in text and invoke built-in `search_web` only when live web lookup is genuinely needed (never on raw-JSON, compaction, or `tool_choice=none` turns)."
 	}
 	s.mu.Lock()
 	skipReprune := s.skipSystemReprune
@@ -2565,12 +2573,16 @@ func (s *AcpProjectSession) buildAppendSystemPromptWithText(toolsCatalog []ToolD
 	}
 	activeMode := s.activeEngineAgentMode()
 	if activeMode == AgentModeDefault {
-		if cwd != "" {
+		skipSyntheticDefaultCwd := len(toolsCatalog) == 0 && customSys != "" && cwd == DefaultCwd && !strings.Contains(sysText, cwd)
+		if cwd != "" && !skipSyntheticDefaultCwd {
 			cwdHeader := "Primary working directory: " + cwd + " (overrides any default path shown in <user_information>)."
 			if customSys == "" {
 				customSys = cwdHeader
 			} else if !strings.Contains(customSys, cwd) {
 				customSys = cwdHeader + "\n\n" + customSys
+			} else if !strings.Contains(customSys, "<user_information>") {
+				overrideLine := "Active workspace directory: " + cwd + " (overrides any placeholder path shown in <user_information>)."
+				customSys = overrideLine + "\n\n" + customSys
 			}
 		}
 		toolMappingSummary = defaultAgentSemanticOverrides + "\n\n" + toolMappingSummary
@@ -2675,7 +2687,7 @@ func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog 
 		wakeMethod = "session/resume"
 		rawWakeRes, err = eng.RPC(wakeMethod, params, 60*time.Second)
 	}
-	if err != nil && caps.Load {
+	if err != nil && !isSessionNotFoundRPCError(err) && caps.Load {
 		wakeMethod = "session/load"
 		rawWakeRes, err = eng.RPC(wakeMethod, params, 90*time.Second)
 	}
@@ -2729,10 +2741,13 @@ func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog 
 	appliedTier, curOpts, err := s.pinSessionConfigWithInitial(hibSid, mInfo, thoughtLevel, rawWakeRes)
 	if err != nil {
 		s.mu.Lock()
-		if s.SessionID == "" && s.HibernatedSessionID == "" {
+		if !isSessionNotFoundRPCError(err) && s.SessionID == "" && s.HibernatedSessionID == "" {
 			s.HibernatedSessionID = hibSid
 			s.HibernatedParkedCallIDs = prevHibParked
 			s.HibernatedParkedCalls = prevHibMeta
+			s.syncPhaseLocked()
+		} else if s.SessionID == "" {
+			s.LastWakeMethod = ""
 			s.syncPhaseLocked()
 		}
 		s.mu.Unlock()

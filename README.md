@@ -367,7 +367,7 @@ Most setups only edit the first four variables. Full list is in [`.env.example`]
 | `AGY_DASHBOARD_PEERS` | *(empty)* | View remote gateway nodes in one `:18891` panel (`id\|label\|url\|key;...`) |
 | `AGY_PROXY_PRESETS_FILE` / `AGY_RESIN_HOST` / `AGY_RESIN_PROXY_TOKEN` | *(optional)* | Named static proxy presets for `:18891` |
 | `AGY_MEM_PRESSURE_WARN_PCT` / `HIGH_PCT` | `70` / `80` | Container RAM warning and high-pressure eviction thresholds (%) |
-| `AGY_PROMPT_FIRST_CHUNK_TIMEOUT_SEC` / `STREAM_IDLE_TIMEOUT_SEC` | `360` / `180` | Timeout waiting for first token (s) and max gap between stream chunks (s) |
+| `AGY_PROMPT_FIRST_CHUNK_TIMEOUT_SEC` / `AGY_PROMPT_THOUGHT_IDLE_TIMEOUT_SEC` / `STREAM_IDLE_TIMEOUT_SEC` | `360` / `480` / `180` | Timeout waiting for first token, thought-only silence, and max gap between stream chunks (s) |
 | `AGY_PREFILL_CANCEL_MIN_ELAPSED_SEC` / `GRACE_SEC` | `30` / `45` | Keep slow requests (`>=30s`) running for `45s` if the client disconnects so a retry can reuse the result |
 | `AGY_MEDIA_RELAY_MAX_BYTES` / `MAX_FILES` | `20971520` / `3` | Per-file byte limit (`20 MiB` default) and max files per request for Media Relay |
 | `AGY_CONV_KEEP_DAYS` / `AGY_ACP_LOG_MAX_MB` | `4` *(Compose)* / `64` | Conversation retention days and per-account worker log size cap (MiB) |

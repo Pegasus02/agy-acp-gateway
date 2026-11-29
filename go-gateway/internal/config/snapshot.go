@@ -33,6 +33,9 @@ type Snapshot struct {
 	MaxConcurrentPromptsEnvSet   bool
 	PromptIdleTimeout            time.Duration
 	PromptMaxDuration            time.Duration
+	PromptFirstChunkTimeout      time.Duration
+	PromptThoughtIdleTimeout     time.Duration
+	PromptStreamIdleTimeout      time.Duration
 	IdleWorkerTtl                time.Duration
 	ParkedTtl                    time.Duration
 	ParkedTtlEnvSet              bool
@@ -407,6 +410,13 @@ func LoadFromEnv() *Snapshot {
 	if promptMaxDuration < promptIdleTimeout {
 		promptMaxDuration = promptIdleTimeout
 	}
+	firstChunkSec := EnvInt("AGY_PROMPT_FIRST_CHUNK_TIMEOUT_SEC", 360)
+	defaultThoughtSec := 480
+	if firstChunkSec > defaultThoughtSec {
+		defaultThoughtSec = firstChunkSec
+	}
+	thoughtIdleSec := EnvInt("AGY_PROMPT_THOUGHT_IDLE_TIMEOUT_SEC", defaultThoughtSec)
+	streamIdleSec := EnvInt("AGY_PROMPT_STREAM_IDLE_TIMEOUT_SEC", 180)
 	childGwMemEnvSet := strings.TrimSpace(os.Getenv("AGY_CHILD_GATEWAY_GOMEMLIMIT")) != ""
 	const (
 		defaultMediaRelayMaxBytes = 20 * 1024 * 1024
@@ -451,6 +461,9 @@ func LoadFromEnv() *Snapshot {
 		MaxConcurrentPromptsEnvSet:   maxPromptsEnvSet,
 		PromptIdleTimeout:            promptIdleTimeout,
 		PromptMaxDuration:            promptMaxDuration,
+		PromptFirstChunkTimeout:      time.Duration(firstChunkSec) * time.Second,
+		PromptThoughtIdleTimeout:     time.Duration(thoughtIdleSec) * time.Second,
+		PromptStreamIdleTimeout:      time.Duration(streamIdleSec) * time.Second,
 		IdleWorkerTtl:                time.Duration(EnvInt("AGY_IDLE_WORKER_TTL_SEC", 180)) * time.Second,
 		ParkedTtl:                    parkedDur,
 		ParkedTtlEnvSet:              parkedSec > 0,

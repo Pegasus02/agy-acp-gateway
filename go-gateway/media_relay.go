@@ -1990,6 +1990,10 @@ func (gs *GatewayServer) RunMediaRelayTurn(
 	if err != nil {
 		return TurnResult{}, err
 	}
+	if soInst := extractStructuredOutputInstruction(body); soInst != "" {
+		promptBlocks = appendTurnDirectiveToPromptBlocks(promptBlocks, soInst)
+		promptChars = promptBlocksCharLen(promptBlocks)
+	}
 
 	eng, releaseEng, err := GlobalMediaRelay.acquire()
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -534,5 +535,305 @@ func TestV2327_UpstreamMit01_QuotaSubprocessUsesSetsid(t *testing.T) {
 	}
 	if cmd.SysProcAttr.Setpgid {
 		t.Fatalf("expected Setpgid=false when Setsid=true, got %+v", cmd.SysProcAttr)
+	}
+}
+
+func newPipeBackedSplitEngine(t *testing.T) *SharedAcpEngine {
+	t.Helper()
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pr.Close()
+		_ = pw.Close()
+	})
+	go func() { _, _ = io.Copy(io.Discard, pr) }()
+	eng := newSharedAcpEngine()
+	eng.stdinMu.Lock()
+	eng.stdin = bufio.NewWriter(pw)
+	eng.stdinMu.Unlock()
+	eng.gen.Store(1)
+	return eng
+}
+
+func waitForActiveTurnAndPendingRPC(t *testing.T, s *AcpProjectSession, eng *SharedAcpEngine) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		hasTurn := s.activeTurn != nil
+		s.mu.Unlock()
+		hasPending := false
+		eng.pending.Range(func(_, _ any) bool {
+			hasPending = true
+			return false
+		})
+		if hasTurn && hasPending {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for activeTurn and pending RPC registration")
+}
+
+func TestStreamIdle_ThoughtOnlySilentFunctionCallSurvivesPastStreamIdle(t *testing.T) {
+	origIdle := PromptIdleTimeout
+	origFirst := PromptFirstChunkTimeout
+	origThought := PromptThoughtIdleTimeout
+	origStream := PromptStreamIdleTimeout
+	t.Cleanup(func() {
+		PromptIdleTimeout = origIdle
+		PromptFirstChunkTimeout = origFirst
+		PromptThoughtIdleTimeout = origThought
+		PromptStreamIdleTimeout = origStream
+	})
+
+	PromptIdleTimeout = 5 * time.Second
+	PromptFirstChunkTimeout = 300 * time.Millisecond
+	PromptThoughtIdleTimeout = 450 * time.Millisecond
+	PromptStreamIdleTimeout = 45 * time.Millisecond
+
+	eng := newPipeBackedSplitEngine(t)
+	sid := "00000000-0000-4000-8000-000000004801"
+	s := NewAcpProjectSession("sid:thought-silent-fc:u:1", t.TempDir(), "")
+	s.Engine = eng
+	s.SessionID = sid
+	s.engineGen = eng.CurrentGen()
+	eng.RegisterSession(sid, s)
+
+	go func() {
+		waitForActiveTurnAndPendingRPC(t, s, eng)
+		// Emit thought chunk, then stay completely silent for 130ms (> 2.8x stream_idle=45ms)
+		// simulating silent upstream large functionCall JSON generation before tool_call / end_turn.
+		s.HandleSessionTextChunk("agent_thought_chunk", "synthesizing large structured functionCall arguments...")
+		time.Sleep(130 * time.Millisecond)
+		s.TouchPromptActivityForUpdateMap("tool_call", map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call_fc_1",
+			"title":         "mcp_ws-bridge_ws_Write_abc123",
+			"rawInput":      map[string]any{"file_path": "/tmp/out.go"},
+		})
+		eng.pending.Range(func(_, v any) bool {
+			ch := v.(chan rpcResult)
+			select {
+			case ch <- rpcResult{Result: json.RawMessage(`{"stopReason":"end_turn"}`)}:
+			default:
+			}
+			return true
+		})
+	}()
+
+	res, err := s.executePromptOrPark(context.Background(), []map[string]any{{"type": "text", "text": "write big file"}}, nil, 0)
+	if err != nil {
+		t.Fatalf("expected silent functionCall generation after thought chunk to survive past stream_idle, got err=%v", err)
+	}
+	if res.StopReason != "end_turn" || !strings.Contains(res.Thinking, "synthesizing large") {
+		t.Fatalf("unexpected TurnResult: %+v", res)
+	}
+	if res.FirstChunkAt.IsZero() {
+		t.Fatal("expected FirstChunkAt preserved on agent_thought_chunk for TTFT telemetry")
+	}
+}
+
+func TestStreamIdle_ThoughtOnlyGenuineHangTimesOutAtThoughtIdle(t *testing.T) {
+	origIdle := PromptIdleTimeout
+	origFirst := PromptFirstChunkTimeout
+	origThought := PromptThoughtIdleTimeout
+	origStream := PromptStreamIdleTimeout
+	t.Cleanup(func() {
+		PromptIdleTimeout = origIdle
+		PromptFirstChunkTimeout = origFirst
+		PromptThoughtIdleTimeout = origThought
+		PromptStreamIdleTimeout = origStream
+	})
+
+	PromptIdleTimeout = 5 * time.Second
+	PromptFirstChunkTimeout = 450 * time.Millisecond
+	PromptThoughtIdleTimeout = 140 * time.Millisecond
+	PromptStreamIdleTimeout = 40 * time.Millisecond
+
+	eng := newPipeBackedSplitEngine(t)
+	sid := "00000000-0000-4000-8000-000000004802"
+	s := NewAcpProjectSession("sid:thought-genuine-hang:u:1", t.TempDir(), "")
+	s.Engine = eng
+	s.SessionID = sid
+	s.engineGen = eng.CurrentGen()
+	eng.RegisterSession(sid, s)
+
+	var thoughtSentAt atomic.Int64
+	go func() {
+		waitForActiveTurnAndPendingRPC(t, s, eng)
+		thoughtSentAt.Store(time.Now().UnixNano())
+		s.HandleSessionTextChunk("agent_thought_chunk", "thinking then hanging forever without visible text")
+	}()
+
+	_, err := s.executePromptOrPark(context.Background(), []map[string]any{{"type": "text", "text": "hang in thought"}}, nil, 0)
+	if err == nil || !strings.Contains(err.Error(), "thought_idle idle") {
+		t.Fatalf("expected thought_idle timeout error, got %v", err)
+	}
+	if ts := thoughtSentAt.Load(); ts > 0 {
+		sinceThought := time.Since(time.Unix(0, ts))
+		if sinceThought < 110*time.Millisecond || sinceThought >= 380*time.Millisecond {
+			t.Fatalf("expected timeout near 140ms thought_idle (past 40ms stream_idle, before 450ms first_chunk), got %v", sinceThought)
+		}
+	}
+	s.mu.Lock()
+	forceRoll := s.ForceRolloverNext
+	s.mu.Unlock()
+	if forceRoll {
+		t.Fatal("expected ForceRolloverNext == false after pre-text thought_idle timeout")
+	}
+}
+
+func TestStreamIdle_PostThoughtVisibleTextSwitchesCleanlyAndCatchesMidStreamHang(t *testing.T) {
+	origIdle := PromptIdleTimeout
+	origFirst := PromptFirstChunkTimeout
+	origThought := PromptThoughtIdleTimeout
+	origStream := PromptStreamIdleTimeout
+	t.Cleanup(func() {
+		PromptIdleTimeout = origIdle
+		PromptFirstChunkTimeout = origFirst
+		PromptThoughtIdleTimeout = origThought
+		PromptStreamIdleTimeout = origStream
+	})
+
+	// Part 1: Deterministic race-window guard on streamSince when transitioning from long thought_idle
+	// (> streamIdleTO) to stream_idle right before promptLastActivityNs is updated.
+	PromptIdleTimeout = 5 * time.Second
+	PromptFirstChunkTimeout = 500 * time.Millisecond
+	PromptThoughtIdleTimeout = 400 * time.Millisecond
+	PromptStreamIdleTimeout = 60 * time.Millisecond
+
+	var phDuringThought, phOnFirstVisibleText promptIdlePhase
+	stubEng := &stubSplitAcpEngine{}
+	sRace := NewAcpProjectSession("sid:thought-to-text-race:u:1", t.TempDir(), "")
+	sRace.Engine = stubEng
+	sRace.SessionID = "00000000-0000-4000-8000-000000004803"
+	sRace.engineGen = 1
+	stubEng.splitHook = func(ctx context.Context, method string, params any, maxDuration time.Duration, lastAct *atomic.Int64, start time.Time, phaseFn func() promptIdlePhase) (json.RawMessage, error) {
+		sRace.mu.Lock()
+		turn := sRace.activeTurn
+		sRace.mu.Unlock()
+		staleThoughtAt := time.Now().Add(-200 * time.Millisecond)
+		turn.mu.Lock()
+		turn.firstChunk = staleThoughtAt
+		turn.firstThoughtAt = staleThoughtAt
+		turn.lastThoughtAt = staleThoughtAt
+		turn.mu.Unlock()
+		lastAct.Store(0) // Stale activity clock before touchPromptActivity runs
+
+		phDuringThought = phaseFn()
+
+		// Simulate HandleSessionTextChunk setting turn.firstTextAt before s.touchPromptActivity() runs.
+		nowText := time.Now()
+		turn.mu.Lock()
+		turn.firstTextAt = nowText
+		turn.textChunks = append(turn.textChunks, "first visible token")
+		turn.mu.Unlock()
+
+		phOnFirstVisibleText = phaseFn()
+		return json.RawMessage(`{"stopReason":"end_turn"}`), nil
+	}
+	if _, err := sRace.executePromptOrPark(context.Background(), []map[string]any{{"type": "text", "text": "race check"}}, nil, 0); err != nil {
+		t.Fatalf("race check executePromptOrPark failed: %v", err)
+	}
+	if phDuringThought.phaseName != "thought_idle" || phDuringThought.timeout != 400*time.Millisecond {
+		t.Fatalf("expected thought_idle (400ms), got %+v", phDuringThought)
+	}
+	if phOnFirstVisibleText.phaseName != "stream_idle" || phOnFirstVisibleText.timeout != 60*time.Millisecond {
+		t.Fatalf("expected stream_idle (60ms) after firstTextAt, got %+v", phOnFirstVisibleText)
+	}
+	if age := time.Since(phOnFirstVisibleText.since); age > 50*time.Millisecond {
+		t.Fatalf("streamSince failed to advance to firstTextAt (age=%v, would false-positive stream_idle!)", age)
+	}
+
+	// Part 2: End-to-end SharedAcpEngine.RPCWithSplitActivity proof: survives long thought (> stream_idle),
+	// switches cleanly to stream_idle on visible text, aborts mid-stream hang, and sets ForceRolloverNext=true.
+	PromptFirstChunkTimeout = 600 * time.Millisecond
+	PromptThoughtIdleTimeout = 500 * time.Millisecond
+	PromptStreamIdleTimeout = 65 * time.Millisecond
+
+	eng := newPipeBackedSplitEngine(t)
+	sid := "00000000-0000-4000-8000-000000004804"
+	sHang := NewAcpProjectSession("sid:post-thought-text-hang:u:1", t.TempDir(), "")
+	sHang.Engine = eng
+	sHang.SessionID = sid
+	sHang.engineGen = eng.CurrentGen()
+	eng.RegisterSession(sid, sHang)
+
+	var textSentAt atomic.Int64
+	go func() {
+		waitForActiveTurnAndPendingRPC(t, sHang, eng)
+		sHang.HandleSessionTextChunk("agent_thought_chunk", "long reasoning phase exceeding stream_idle")
+		time.Sleep(115 * time.Millisecond) // > 65ms stream_idle, survives under 500ms thought_idle
+		textSentAt.Store(time.Now().UnixNano())
+		sHang.HandleSessionTextChunk("agent_message_chunk", "Visible partial answer before mid-stream hang.\n")
+	}()
+
+	_, err := sHang.executePromptOrPark(context.Background(), []map[string]any{{"type": "text", "text": "mid-stream hang"}}, nil, 0)
+	if err == nil || !strings.Contains(err.Error(), "stream_idle idle") {
+		t.Fatalf("expected stream_idle timeout error after post-thought visible text stall, got %v", err)
+	}
+	if ts := textSentAt.Load(); ts > 0 {
+		sinceText := time.Since(time.Unix(0, ts))
+		if sinceText < 45*time.Millisecond || sinceText >= 350*time.Millisecond {
+			t.Fatalf("expected stream_idle abort near 65ms after visible text (well before 500ms thought_idle), got %v", sinceText)
+		}
+	}
+	sHang.mu.Lock()
+	forceRoll := sHang.ForceRolloverNext
+	sHang.mu.Unlock()
+	if !forceRoll {
+		t.Fatal("expected ForceRolloverNext == true after post-text stream_idle timeout cancel")
+	}
+}
+
+func TestStreamIdle_EffectivePromptPhaseTimeoutsAndConfigReload(t *testing.T) {
+	origIdle := PromptIdleTimeout
+	origFirst := PromptFirstChunkTimeout
+	origThought := PromptThoughtIdleTimeout
+	origStream := PromptStreamIdleTimeout
+	t.Cleanup(func() {
+		initConfig()
+		PromptIdleTimeout = origIdle
+		PromptFirstChunkTimeout = origFirst
+		PromptThoughtIdleTimeout = origThought
+		PromptStreamIdleTimeout = origStream
+	})
+
+	// 1. Sub-second test values are NOT auto-elevated at runtime (thoughtIdleTO < firstChunkTO preserved).
+	PromptFirstChunkTimeout = 300 * time.Millisecond
+	PromptThoughtIdleTimeout = 120 * time.Millisecond
+	PromptStreamIdleTimeout = 45 * time.Millisecond
+	fc, ti, si := effectivePromptPhaseTimeouts(10 * time.Second)
+	if fc != 300*time.Millisecond || ti != 120*time.Millisecond || si != 45*time.Millisecond {
+		t.Fatalf("unexpected sub-second phase timeouts: first=%v thought=%v stream=%v", fc, ti, si)
+	}
+	fc2, si2 := effectivePromptSplitTimeouts(10 * time.Second)
+	if fc2 != 300*time.Millisecond || si2 != 45*time.Millisecond {
+		t.Fatalf("unexpected 2-return effectivePromptSplitTimeouts: first=%v stream=%v", fc2, si2)
+	}
+
+	// 2. Clamping to smaller idleTO and zero-value fallback defaults.
+	PromptFirstChunkTimeout = 0
+	PromptThoughtIdleTimeout = 0
+	PromptStreamIdleTimeout = 0
+	fcDef, tiDef, siDef := effectivePromptPhaseTimeouts(1800 * time.Second)
+	if fcDef != 360*time.Second || tiDef != 480*time.Second || siDef != 180*time.Second {
+		t.Fatalf("unexpected fallback defaults: first=%v thought=%v stream=%v", fcDef, tiDef, siDef)
+	}
+	fcClamp, tiClamp, siClamp := effectivePromptPhaseTimeouts(90 * time.Second)
+	if fcClamp != 90*time.Second || tiClamp != 90*time.Second || siClamp != 90*time.Second {
+		t.Fatalf("expected all phase timeouts clamped to 90s, got first=%v thought=%v stream=%v", fcClamp, tiClamp, siClamp)
+	}
+
+	// 3. initConfig() reloads all three globals from environment variables.
+	t.Setenv("AGY_PROMPT_FIRST_CHUNK_TIMEOUT_SEC", "420")
+	t.Setenv("AGY_PROMPT_THOUGHT_IDLE_TIMEOUT_SEC", "540")
+	t.Setenv("AGY_PROMPT_STREAM_IDLE_TIMEOUT_SEC", "150")
+	initConfig()
+	if PromptFirstChunkTimeout != 420*time.Second ||
+		PromptThoughtIdleTimeout != 540*time.Second ||
+		PromptStreamIdleTimeout != 150*time.Second {
+		t.Fatalf("initConfig failed to refresh split timeouts: first=%v thought=%v stream=%v",
+			PromptFirstChunkTimeout, PromptThoughtIdleTimeout, PromptStreamIdleTimeout)
 	}
 }

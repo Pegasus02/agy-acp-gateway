@@ -367,7 +367,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-3.1-flash-image:generateCo
 | `AGY_DASHBOARD_PEERS` | *(空)* | 在同一个 `:18891` 面板汇总查看多台机器的网关（`id\|名称\|url\|key;...`） |
 | `AGY_PROXY_PRESETS_FILE` / `AGY_RESIN_HOST` / `AGY_RESIN_PROXY_TOKEN` | *(可选)* | 为面板配置命名的静态代理池预设 |
 | `AGY_MEM_PRESSURE_WARN_PCT` / `HIGH_PCT` | `70` / `80` | 容器内存告警与高压回收百分比阈值 |
-| `AGY_PROMPT_FIRST_CHUNK_TIMEOUT_SEC` / `STREAM_IDLE_TIMEOUT_SEC` | `360` / `180` | 首字返回超时（秒）与流式输出间隔超时（秒） |
+| `AGY_PROMPT_FIRST_CHUNK_TIMEOUT_SEC` / `AGY_PROMPT_THOUGHT_IDLE_TIMEOUT_SEC` / `STREAM_IDLE_TIMEOUT_SEC` | `360` / `480` / `180` | 首字返回超时、纯思考静默超时与流式输出间隔超时（秒） |
 | `AGY_PREFILL_CANCEL_MIN_ELAPSED_SEC` / `GRACE_SEC` | `30` / `45` | 慢请求运行满 30 秒后若客户端断开，后台继续保留 45 秒供重试复用 |
 | `AGY_MEDIA_RELAY_MAX_BYTES` / `MAX_FILES` | `20971520` / `3` | 音视频/扫描 PDF 单文件字节上限（默认 20 MiB）与单次文件数上限 |
 | `AGY_CONV_KEEP_DAYS` / `AGY_ACP_LOG_MAX_MB` | `4` *(Compose)* / `64` | 会话文件保留天数与单账号日志体积上限（MiB） |

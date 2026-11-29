@@ -1,16 +1,21 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"agy-acp-gateway-go/internal/acp"
 )
 
 type v24MockCancelEngine struct {
@@ -97,7 +102,19 @@ func TestV24_RE2DFAComplementMatchersAndCleanroomInvariants(t *testing.T) {
 		}
 	}
 
-	// Cleanroom invariant: never transmit "antigravity" or "gateway mode" in outbound append or hook reasons.
+	// Cleanroom invariant: never transmit "antigravity", "gateway mode", or client vendor brand names
+	// in outbound append instructions or hook denial reasons.
+	forbiddenCleanroom := []string{
+		"antigravity",
+		"gateway mode",
+		"anthropic",
+		"claude",
+		"openai",
+		"codex",
+		"cursor",
+		"windsurf",
+		"cline",
+	}
 	for name, txt := range map[string]string{
 		"mainHookDeny":  defaultAgentMainHookDenyJSON,
 		"mediaHookDeny": defaultAgentMediaHookDenyJSON,
@@ -105,8 +122,78 @@ func TestV24_RE2DFAComplementMatchersAndCleanroomInvariants(t *testing.T) {
 		"mediaSysInstr": mediaRelayDefaultSystemInstructions,
 	} {
 		low := strings.ToLower(txt)
-		if strings.Contains(low, "antigravity") || strings.Contains(low, "gateway mode") {
-			t.Fatalf("cleanroom violation in %s: %q", name, txt)
+		for _, bad := range forbiddenCleanroom {
+			if strings.Contains(low, bad) {
+				t.Fatalf("cleanroom violation (%q) in %s: %q", bad, name, txt)
+			}
+		}
+	}
+
+	// Size & token budget invariants: defaultAgentSemanticOverrides <1400B & <260 tokens;
+	// mediaRelayDefaultSystemInstructions <160 tokens.
+	if len(defaultAgentSemanticOverrides) >= 1400 {
+		t.Fatalf("defaultAgentSemanticOverrides byte budget exceeded: got %dB, want <1400B", len(defaultAgentSemanticOverrides))
+	}
+	approxTokens := func(s string) int {
+		// Conservative BPE token upper-bound: max(words*1.35, bytes/5).
+		words := len(strings.Fields(s))
+		byWords := (words*135 + 99) / 100
+		byBytes := (len(s) + 4) / 5
+		if byBytes > byWords {
+			return byBytes
+		}
+		return byWords
+	}
+	if tok := approxTokens(defaultAgentSemanticOverrides); tok >= 260 {
+		t.Fatalf("defaultAgentSemanticOverrides token budget exceeded: got ~%d tokens, want <260", tok)
+	}
+	if tok := approxTokens(mediaRelayDefaultSystemInstructions); tok >= 160 {
+		t.Fatalf("mediaRelayDefaultSystemInstructions token budget exceeded: got ~%d tokens, want <160", tok)
+	}
+
+	// Verify explicit disabled built-in tools and output/hygiene guards in defaultAgentSemanticOverrides.
+	for _, must := range []string{
+		"[Workspace Context]",
+		"<user_information>",
+		"update_steps",
+		"ask_question",
+		"manage_task",
+		"schedule",
+		"send_message",
+		"list_resources",
+		"read_resource",
+		"generate_image",
+		"search_web",
+		"tool_choice=none",
+		"ws_await_result",
+		"dsh_await_result",
+		"brain/",
+		"file://",
+		"conversation://",
+		"SKILL.md",
+	} {
+		if !strings.Contains(defaultAgentSemanticOverrides, must) {
+			t.Fatalf("defaultAgentSemanticOverrides missing required guard %q:\n%s", must, defaultAgentSemanticOverrides)
+		}
+	}
+	if strings.Contains(defaultAgentSemanticOverrides, "without calling any tool") {
+		t.Fatalf("defaultAgentSemanticOverrides still contains contradictory 0-tool wording:\n%s", defaultAgentSemanticOverrides)
+	}
+
+	// Verify ws-media system instructions include SKILL.md, brain/, carousel/slide, slash, and link guards.
+	for _, must := range []string{
+		"read_file",
+		"SKILL.md",
+		"brain/",
+		"carousel/slide",
+		"slash commands",
+		"file://",
+		"conversation://",
+		"persona",
+		"output format",
+	} {
+		if !strings.Contains(mediaRelayDefaultSystemInstructions, must) {
+			t.Fatalf("mediaRelayDefaultSystemInstructions missing required guard %q:\n%s", must, mediaRelayDefaultSystemInstructions)
 		}
 	}
 }
@@ -453,6 +540,34 @@ func TestV24_SessionAgentModePersistenceAndSystemPromptOverrides(t *testing.T) {
 	}
 	if !strings.Contains(appDefault, "/workspace/my-project") {
 		t.Fatalf("default mode append prompt must inject real s.Cwd even when customSys != empty: %s", appDefault)
+	}
+	if !strings.Contains(appDefault, "No external workspace tools are attached; answer directly in text and invoke built-in `search_web` only when live web lookup is genuinely needed") {
+		t.Fatalf("0-tool summary was not reconciled with defaultAgentSemanticOverrides:\n%s", appDefault)
+	}
+
+	// When customSys ALREADY contains s.Cwd (e.g. coding harness), it must still prepend the concise <user_information> override!
+	appHarness := s.buildAppendSystemPromptWithText([]ToolDef{{Name: "Read", McpName: "ws_Read_1234", Parameters: map[string]any{}}}, "Primary working directory: /workspace/my-project\nCustom harness rules.")
+	if !strings.Contains(appHarness, "Active workspace directory: /workspace/my-project (overrides any placeholder path shown in <user_information>).") {
+		t.Fatalf("expected explicit <user_information> cwd override when customSys already contains s.Cwd:\n%s", appHarness)
+	}
+	if !strings.Contains(appHarness, "Primary working directory: /workspace/my-project") {
+		t.Fatalf("expected original customSys cwd line preserved:\n%s", appHarness)
+	}
+
+	// Pure-API 0-tool request with custom persona and DefaultCwd must NOT inject synthetic DefaultCwd header.
+	sPure := NewAcpProjectSession("conv-pure-persona", DefaultCwd, "You are a concise French translator. Reply in plain French only.")
+	appPure := sPure.buildAppendSystemPromptWithText(nil, "You are a concise French translator. Reply in plain French only.")
+	if strings.Contains(appPure, "Primary working directory:") || strings.Contains(appPure, "Active workspace directory:") {
+		t.Fatalf("0-tool pure-API custom persona with DefaultCwd must NOT get synthetic cwd header:\n%s", appPure)
+	}
+	if !strings.Contains(appPure, "You are a concise French translator.") {
+		t.Fatalf("expected custom persona preserved in [Workspace Context]:\n%s", appPure)
+	}
+
+	// buildTurnDirectivePromptTail must emit tool_choice=none constraint even when len(toolsCatalog) == 0.
+	zeroToolNoneTail := buildTurnDirectivePromptTail(TurnPromptDirective{ToolChoice: TurnToolChoice{Mode: "none"}}, nil)
+	if !strings.Contains(zeroToolNoneTail, "[Turn Constraint: tool_choice=none") {
+		t.Fatalf("expected tool_choice=none directive even with 0 declared tools, got %q", zeroToolNoneTail)
 	}
 
 	t.Setenv("AGY_ACP_AGENT_MODE", "custom")
@@ -899,5 +1014,459 @@ func TestV24_ImportOAuthTokenValidationSymlinkGuardAndRollback(t *testing.T) {
 	afterExt, _ := os.ReadFile(extTarget)
 	if !strings.Contains(string(afterExt), "do_not_touch_user_token") {
 		t.Fatalf("C2 VIOLATION: symlinked tokPath target was overwritten: %s", string(afterExt))
+	}
+}
+
+func TestV24_MediaRelayStructuredOutputAndDefaultAgentGuards(t *testing.T) {
+	prevDB := GatewayStateDB
+	tmp := t.TempDir()
+	pureHome := filepath.Join(tmp, "pure-home")
+	cliDir := filepath.Join(pureHome, DefaultAppDataDirName)
+	if err := os.MkdirAll(filepath.Join(cliDir, "cache"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir, "antigravity-oauth-token"), []byte("dummy-test-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir, "installation_id"), []byte("inst-test-01"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir, "cache", "antigravity-keyring-unavailable"), []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	recDir := filepath.Join(tmp, "acp-rec")
+	t.Setenv("AGY_ACP_BIN", fakeAcpBin)
+	t.Setenv("AGY_PURE_API_HOME", pureHome)
+	t.Setenv("AGY_STATE_DB", filepath.Join(tmp, "state.db"))
+	t.Setenv("AGY_GW_LOG", filepath.Join(tmp, "gw.log"))
+	t.Setenv("AGY_ACP_RECORD", recDir)
+	t.Setenv("AGY_TOS_TRIPPED_FILE", filepath.Join(tmp, "tos-tripped"))
+	t.Setenv("AGY_MEDIA_RELAY", "1")
+	t.Setenv("AGY_ACCOUNTS_FILE", filepath.Join(tmp, "accounts.json"))
+	t.Setenv("FAKE_ACP_VERSION", "1.5.20")
+	t.Setenv("AGY_ACP_AGENT_MODE", "auto")
+	initConfig()
+	StopMediaRelayEngine()
+
+	gs := NewGatewayServer()
+	t.Cleanup(func() {
+		gs.Close()
+		StopMediaRelayEngine()
+		GlobalEngine.StopEngine()
+		mh := filepath.Join(pureHome, MediaRelayHomeSubdir)
+		for _, sub := range []string{"w", "empty-home", "empty-cwd", "tmp"} {
+			_ = os.Chmod(filepath.Join(mh, sub), 0700)
+		}
+		initConfig()
+		InitGlobalStore(prevDB)
+	})
+
+	sel := ResolveRequestedModel("gemini-3.8-flash", nil)
+	att := stagedMediaAttachment{
+		mimeType: "audio/wav",
+		rawBytes: []byte("RIFF\x24\x00\x00\x00WAVEfmt "),
+	}
+	body := map[string]any{
+		"response_format": map[string]any{
+			"type": "json_schema",
+			"json_schema": map[string]any{
+				"name": "ClipSummary",
+				"schema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"summary": map[string]any{"type": "string"},
+					},
+					"required": []any{"summary"},
+				},
+			},
+		},
+	}
+	msgs := []map[string]any{
+		{"role": "user", "content": "/plan"},
+	}
+
+	res, err := gs.RunMediaRelayTurn(context.Background(), nil, body, msgs, "Caller JSON extractor persona.", sel, []stagedMediaAttachment{att}, nil)
+	if err != nil {
+		t.Fatalf("RunMediaRelayTurn failed: %v", err)
+	}
+	if !strings.Contains(res.Text, "MEDIA_OK") {
+		t.Fatalf("unexpected ws-media reply: %q", res.Text)
+	}
+
+	recBytes, err := os.ReadFile(filepath.Join(recDir, "acp-traffic.ndjson"))
+	if err != nil {
+		t.Fatalf("read acp-traffic.ndjson: %v", err)
+	}
+	var outLines strings.Builder
+	for _, rawLine := range strings.Split(strings.TrimSpace(string(recBytes)), "\n") {
+		var row struct {
+			Dir  string `json:"dir"`
+			Line string `json:"line"`
+		}
+		if json.Unmarshal([]byte(rawLine), &row) == nil && row.Dir == "out" {
+			outLines.WriteString(row.Line)
+			outLines.WriteByte('\n')
+		}
+	}
+	recStr := outLines.String()
+	for _, wantNew := range []string{"SKILL.md", "brain/", "conversation://", "Caller JSON extractor persona."} {
+		if !strings.Contains(recStr, wantNew) {
+			t.Fatalf("expected %q in ws-media session/new append prompt, got traffic:\n%s", wantNew, recStr)
+		}
+	}
+	if !strings.Contains(recStr, "[Structured Output Requirement: Respond ONLY with valid raw JSON") || !strings.Contains(recStr, `strictly conforming to this JSON Schema: {\"properties\":`) {
+		t.Fatalf("expected structured output schema instruction forwarded into ws-media session/prompt, got:\n%s", recStr)
+	}
+	if !strings.Contains(recStr, `​/plan`) && !strings.Contains(recStr, "​/plan") {
+		t.Fatalf("expected Default Agent slash escaping applied AFTER structured output append, got:\n%s", recStr)
+	}
+}
+
+type v24Rpc32002Engine struct {
+	mu               sync.Mutex
+	gen              uint64
+	alive            bool
+	listeners        map[string]acp.SessionListener
+	rpcLog           []string
+	promptBySid      map[string]string
+	nextSeq          int
+	failResume       map[string]error
+	failLoad         map[string]error
+	failSetCfg       map[string]error
+	failPromptOnce   map[string]error
+	failCloseSession map[string]error
+}
+
+func newV24Rpc32002Engine() *v24Rpc32002Engine {
+	return &v24Rpc32002Engine{
+		gen:              1,
+		alive:            true,
+		listeners:        make(map[string]acp.SessionListener),
+		promptBySid:      make(map[string]string),
+		failResume:       make(map[string]error),
+		failLoad:         make(map[string]error),
+		failSetCfg:       make(map[string]error),
+		failPromptOnce:   make(map[string]error),
+		failCloseSession: make(map[string]error),
+	}
+}
+
+func (e *v24Rpc32002Engine) EnsureStarted() error { return nil }
+func (e *v24Rpc32002Engine) StopEngine()          {}
+func (e *v24Rpc32002Engine) IsAlive() bool        { return e.alive }
+func (e *v24Rpc32002Engine) IsBooting() bool      { return false }
+func (e *v24Rpc32002Engine) CurrentGen() uint64   { return e.gen }
+func (e *v24Rpc32002Engine) Capabilities() acp.Capabilities {
+	return acp.Capabilities{Resume: true, Load: true, McpHTTP: true}
+}
+func (e *v24Rpc32002Engine) RegisterListener(sid string, l acp.SessionListener) {
+	e.mu.Lock()
+	e.listeners[sid] = l
+	gen := e.gen
+	e.mu.Unlock()
+	if l != nil {
+		l.SetEngineGen(gen)
+	}
+}
+func (e *v24Rpc32002Engine) UnregisterSession(sid string) {
+	e.mu.Lock()
+	delete(e.listeners, sid)
+	e.mu.Unlock()
+}
+func (e *v24Rpc32002Engine) CloseSession(sid string) error {
+	e.mu.Lock()
+	err := e.failCloseSession[sid]
+	delete(e.listeners, sid)
+	e.mu.Unlock()
+	if isBenignCloseSessionErr(err) {
+		return nil
+	}
+	return err
+}
+func (e *v24Rpc32002Engine) CancelSession(string)               {}
+func (e *v24Rpc32002Engine) EnqueueControlReply(map[string]any) {}
+func (e *v24Rpc32002Engine) BinaryInfo() map[string]any         { return map[string]any{} }
+
+func (e *v24Rpc32002Engine) RPC(method string, params any, _ time.Duration) (json.RawMessage, error) {
+	p, _ := params.(map[string]any)
+	sid, _ := p["sessionId"].(string)
+	e.mu.Lock()
+	e.rpcLog = append(e.rpcLog, method+":"+sid)
+	switch method {
+	case "session/new":
+		e.nextSeq++
+		newSid := fmt.Sprintf("00000000-0000-4000-8000-%012d", 3200200+e.nextSeq)
+		e.mu.Unlock()
+		return json.Marshal(map[string]any{"sessionId": newSid})
+	case "session/resume":
+		if err := e.failResume[sid]; err != nil {
+			e.mu.Unlock()
+			return nil, err
+		}
+		e.mu.Unlock()
+		return json.Marshal(map[string]any{"sessionId": sid})
+	case "session/load":
+		if err := e.failLoad[sid]; err != nil {
+			e.mu.Unlock()
+			return nil, err
+		}
+		e.mu.Unlock()
+		return json.Marshal(map[string]any{"sessionId": sid})
+	case "session/set_config_option":
+		if err := e.failSetCfg[sid]; err != nil {
+			e.mu.Unlock()
+			return nil, err
+		}
+		cfgID, _ := p["configId"].(string)
+		e.mu.Unlock()
+		return json.Marshal(map[string]any{
+			"configOptions": []map[string]any{
+				{"id": cfgID, "currentValue": p["value"]},
+			},
+		})
+	case "session/prompt":
+		if err := e.failPromptOnce[sid]; err != nil {
+			e.mu.Unlock()
+			return nil, err
+		}
+		var sb strings.Builder
+		if blocks, ok := p["prompt"].([]map[string]any); ok {
+			for _, b := range blocks {
+				if t, _ := b["text"].(string); t != "" {
+					sb.WriteString(t)
+					sb.WriteByte('\n')
+				} else if resMap, okR := b["resource"].(map[string]any); okR {
+					if rt, _ := resMap["text"].(string); rt != "" {
+						sb.WriteString(rt)
+						sb.WriteByte('\n')
+					}
+				}
+			}
+		}
+		e.promptBySid[sid] = sb.String()
+		l := e.listeners[sid]
+		e.mu.Unlock()
+		if l != nil {
+			l.HandleSessionUpdate(map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": "OK:" + sid},
+			})
+		}
+		return json.Marshal(map[string]any{"stopReason": "end_turn"})
+	default:
+		e.mu.Unlock()
+		return json.Marshal(map[string]any{})
+	}
+}
+
+func (e *v24Rpc32002Engine) RPCWithSplitActivity(ctx context.Context, method string, params any, maxDuration time.Duration, _ *atomic.Int64, _ time.Time, _ func() promptIdlePhase) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return e.RPC(method, params, maxDuration)
+}
+
+func (e *v24Rpc32002Engine) countMethod(prefix string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, entry := range e.rpcLog {
+		if strings.HasPrefix(entry, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func (e *v24Rpc32002Engine) promptFor(sid string) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.promptBySid[sid]
+}
+
+func TestV24_Agy1520Rpc32002SessionNotFoundRollover(t *testing.T) {
+	prevDB := GatewayStateDB
+	t.Cleanup(func() {
+		initConfig()
+		InitGlobalStore(prevDB)
+	})
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "rpc32002.log")
+	t.Setenv("AGY_GW_LOG", logPath)
+	t.Setenv("AGY_STATE_DB", filepath.Join(tmp, "rpc32002.db"))
+	initConfig()
+
+	rpc32002 := &acpRPCError{Raw: `{"code":-32002,"message":"Invalid session identifier"}`}
+	rpcResNotFound := &acpRPCError{Raw: `{"code":-32603,"message":"Resource not found: session"}`}
+	rpc32602 := &acpRPCError{Raw: `{"code":-32602,"message":"Invalid params: unknown model"}`}
+
+	if !isSessionNotFoundRPCError(rpc32002) || !isSessionNotFoundRPCError(rpcResNotFound) {
+		t.Fatal("expected -32002 and 'Resource not found' classified as session-not-found")
+	}
+	if isSessionNotFoundRPCError(rpc32602) {
+		t.Fatal("genuine -32602 model error must NOT be classified as session-not-found")
+	}
+	if !isBenignCloseSessionErr(rpc32002) {
+		t.Fatal("expected -32002 with arbitrary message treated as benign in isBenignCloseSessionErr")
+	}
+	if !isNonTransientOrFatalUpstreamErr(rpc32002) || isRetryableAcpRpcError(rpc32002) {
+		t.Fatal("expected -32002 classified as non-transient so executePromptOrParkWithRetry never retries dead session in-place")
+	}
+
+	selFlash := ResolveRequestedModel("gemini-3.8-flash", nil)
+	selCarbon := ResolveRequestedModel("gemini-4-carbon", nil)
+
+	// 1. Hibernated session/resume -32002: skips session/load, opens fresh session, replays full history,
+	//    preserves monotonic SessionReuses >= 1, and records mode == "compaction_rollover" (not "sticky_delta").
+	eng := newV24Rpc32002Engine()
+	eng.failCloseSession["dead-close-sid"] = rpc32002
+	if err := eng.CloseSession("dead-close-sid"); err != nil {
+		t.Fatalf("expected benign CloseSession on -32002, got %v", err)
+	}
+
+	s := NewAcpProjectSession("conv:v24-32002", tmp, "System instructions")
+	s.Engine = eng
+	s.Store = &StateStore{}
+
+	// Turn 1 + Turn 2 warm -> establishes SessionReuses == 1 and MessageCount == 4.
+	msgs1 := []map[string]any{{"role": "user", "content": "Turn 1 alphaunique"}}
+	r1, err := s.RunTurn(context.Background(), msgs1, nil, "low", nil, &selFlash)
+	if err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+	sid1 := r1.SessionID
+	msgs2 := []map[string]any{
+		{"role": "user", "content": "Turn 1 alphaunique"},
+		{"role": "assistant", "content": r1.Text},
+		{"role": "user", "content": "Turn 2 betaunique"},
+	}
+	r2, err := s.RunTurn(context.Background(), msgs2, nil, "low", nil, &selFlash)
+	if err != nil {
+		t.Fatalf("Turn 2 failed: %v", err)
+	}
+	if s.SessionReuses != 1 || r2.Mode != "sticky_delta" {
+		t.Fatalf("expected SessionReuses=1 and sticky_delta on Turn 2, got reuses=%d mode=%q", s.SessionReuses, r2.Mode)
+	}
+
+	// Hibernate sid1, then make session/resume fail with -32002.
+	if !s.HibernateWorker("idle_test", false) {
+		t.Fatal("expected HibernateWorker to succeed")
+	}
+	eng.mu.Lock()
+	eng.failResume[sid1] = rpc32002
+	eng.mu.Unlock()
+
+	msgs3 := append(append([]map[string]any(nil), msgs2...),
+		map[string]any{"role": "assistant", "content": r2.Text},
+		map[string]any{"role": "user", "content": "Turn 3 gammaunique"},
+	)
+	r3, err := s.RunTurn(context.Background(), msgs3, nil, "low", nil, &selFlash)
+	if err != nil {
+		t.Fatalf("Turn 3 hibernated -32002 rollover failed: %v", err)
+	}
+	if gotLoad := eng.countMethod("session/load:"); gotLoad != 0 {
+		t.Fatalf("expected session/load skipped on -32002, got %d calls", gotLoad)
+	}
+	if r3.SessionID == sid1 || r3.Mode != "compaction_rollover" {
+		t.Fatalf("expected fresh SessionID and mode=compaction_rollover, got sid=%q (old=%q) mode=%q", r3.SessionID, sid1, r3.Mode)
+	}
+	if s.SessionReuses < 1 || s.CompactionRollovers != 1 {
+		t.Fatalf("expected monotonic SessionReuses>=1 and CompactionRollovers=1, got reuses=%d rollovers=%d", s.SessionReuses, s.CompactionRollovers)
+	}
+	if p3 := eng.promptFor(r3.SessionID); !strings.Contains(p3, "alphaunique") || !strings.Contains(p3, "gammaunique") {
+		t.Fatalf("expected full history replayed onto fresh session %s, got prompt:\n%s", r3.SessionID, p3)
+	}
+
+	// 2. Hibernated wake where session/resume succeeds, then set_config_option returns -32002 (vs -32602):
+	//    -32602 preserves HibernatedSessionID (R5-BUG-07), whereas -32002 clears it and rolls over!
+	sid2 := r3.SessionID
+	if !s.HibernateWorker("idle_test_2", false) {
+		t.Fatal("expected second HibernateWorker to succeed")
+	}
+	eng.mu.Lock()
+	eng.failSetCfg[sid2] = rpc32602
+	eng.mu.Unlock()
+	msgs4 := append(append([]map[string]any(nil), msgs3...),
+		map[string]any{"role": "assistant", "content": r3.Text},
+		map[string]any{"role": "user", "content": "Turn 4 deltaunique"},
+	)
+	if _, err32602 := s.RunTurn(context.Background(), msgs4, nil, "low", nil, &selFlash); err32602 == nil {
+		t.Fatal("expected genuine -32602 during set_config_option to return error")
+	}
+	if s.HibernatedSessionID != sid2 {
+		t.Fatalf("R5-BUG-07 regression: genuine -32602 must preserve HibernatedSessionID=%q, got %q", sid2, s.HibernatedSessionID)
+	}
+
+	// Now switch sid2 set_config_option failure to -32002 -> must roll over to a fresh session cleanly!
+	eng.mu.Lock()
+	eng.failSetCfg[sid2] = rpc32002
+	eng.mu.Unlock()
+	r4, err := s.RunTurn(context.Background(), msgs4, nil, "low", nil, &selFlash)
+	if err != nil {
+		t.Fatalf("Turn 4 set_config_option -32002 rollover failed: %v", err)
+	}
+	if r4.SessionID == sid2 || s.HibernatedSessionID != "" || r4.Mode != "compaction_rollover" {
+		t.Fatalf("expected fresh session and cleared HibernatedSessionID after set_config_option -32002, got sid=%q hib=%q mode=%q",
+			r4.SessionID, s.HibernatedSessionID, r4.Mode)
+	}
+	if p4 := eng.promptFor(r4.SessionID); !strings.Contains(p4, "alphaunique") || !strings.Contains(p4, "deltaunique") {
+		t.Fatalf("expected full history replayed on Turn 4 fresh session, got:\n%s", p4)
+	}
+
+	// 3. Warm session applyModelSelection (model switch to Carbon) hits -32002 -> transparent rollover!
+	sid3 := r4.SessionID
+	eng.mu.Lock()
+	eng.failSetCfg[sid3] = rpc32002
+	eng.mu.Unlock()
+	msgs5 := append(append([]map[string]any(nil), msgs4...),
+		map[string]any{"role": "assistant", "content": r4.Text},
+		map[string]any{"role": "user", "content": "Turn 5 epsilonunique"},
+	)
+	r5, err := s.RunTurn(context.Background(), msgs5, nil, "high", nil, &selCarbon)
+	if err != nil {
+		t.Fatalf("Turn 5 warm applyModelSelection -32002 rollover failed: %v", err)
+	}
+	if r5.SessionID == sid3 || s.ModelID != "gemini-4-carbon" || r5.Mode != "compaction_rollover" {
+		t.Fatalf("expected fresh Carbon session after warm applyModelSelection -32002, got sid=%q model=%q mode=%q",
+			r5.SessionID, s.ModelID, r5.Mode)
+	}
+	if p5 := eng.promptFor(r5.SessionID); !strings.Contains(p5, "alphaunique") || !strings.Contains(p5, "epsilonunique") {
+		t.Fatalf("expected full history replayed after warm applyModelSelection -32002, got:\n%s", p5)
+	}
+
+	// 4. Warm session executePromptOrParkWithRetry (unchanged model/tier -> 0 pre-prompt RPCs) hits -32002 pre-delta:
+	//    0 in-place retries on dead sid4, transparent openFreshSession + full history replay, logs WARM_SESSION_NOT_FOUND_ROLLOVER.
+	sid4 := r5.SessionID
+	promptsOnSid4Before := eng.countMethod("session/prompt:" + sid4)
+	eng.mu.Lock()
+	eng.failPromptOnce[sid4] = rpc32002
+	eng.mu.Unlock()
+	msgs6 := append(append([]map[string]any(nil), msgs5...),
+		map[string]any{"role": "assistant", "content": r5.Text},
+		map[string]any{"role": "user", "content": "Turn 6 zetaunique"},
+	)
+	r6, err := s.RunTurn(context.Background(), msgs6, nil, "high", nil, &selCarbon)
+	if err != nil {
+		t.Fatalf("Turn 6 warm session/prompt -32002 pre-delta rollover failed: %v", err)
+	}
+	if gotDeadPrompts := eng.countMethod("session/prompt:"+sid4) - promptsOnSid4Before; gotDeadPrompts != 1 {
+		t.Fatalf("expected dead warm session %s prompted at most once on Turn 6 (no in-place retry), got %d", sid4, gotDeadPrompts)
+	}
+	if r6.SessionID == sid4 || r6.Mode != "compaction_rollover" {
+		t.Fatalf("expected fresh session and compaction_rollover on Turn 6, got sid=%q mode=%q", r6.SessionID, r6.Mode)
+	}
+	if p6 := eng.promptFor(r6.SessionID); !strings.Contains(p6, "alphaunique") || !strings.Contains(p6, "zetaunique") {
+		t.Fatalf("expected full history replayed on Turn 6 fresh session, got:\n%s", p6)
+	}
+
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read gateway log: %v", err)
+	}
+	logText := string(logBytes)
+	for _, wantLog := range []string{"[HIBERNATED_RESUME_ROLLOVER]", "[WARM_SESSION_NOT_FOUND_ROLLOVER]"} {
+		if !strings.Contains(logText, wantLog) {
+			t.Fatalf("expected %s in gateway log, got:\n%s", wantLog, logText)
+		}
 	}
 }

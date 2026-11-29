@@ -47,6 +47,11 @@ trap cleanup_stage EXIT
 mkdir -p "$stage"
 chmod 700 "$stage"
 cp -a upgrader/. "$stage/"
+for exec_file in agy_prod_upgrader.py gateway_release.sh hot_deploy.sh; do
+  if [ -f "$stage/$exec_file" ] && [ ! -L "$stage/$exec_file" ]; then
+    chmod 0755 "$stage/$exec_file"
+  fi
+done
 if [ "$(id -u)" -eq 0 ]; then
   chown -R root:root "$stage"
 fi

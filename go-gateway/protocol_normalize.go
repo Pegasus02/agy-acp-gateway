@@ -2565,9 +2565,7 @@ func buildTurnDirectivePromptTail(dir TurnPromptDirective, toolsCatalog []ToolDe
 
 	switch dir.ToolChoice.Mode {
 	case "none":
-		if len(toolsCatalog) > 0 {
-			parts = append(parts, "[Turn Constraint: tool_choice=none — Do NOT invoke any tools on this turn; respond directly in assistant text.]")
-		}
+		parts = append(parts, "[Turn Constraint: tool_choice=none — Do NOT invoke any tools on this turn; respond directly in assistant text.]")
 	case "tool":
 		if len(dir.ToolChoice.AllowedOrdered) > 0 {
 			name := dir.ToolChoice.AllowedOrdered[0]

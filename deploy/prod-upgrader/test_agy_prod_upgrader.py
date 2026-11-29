@@ -3141,7 +3141,7 @@ class UpgraderTest(unittest.TestCase):
             smoke_state["body"] = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "OK"}]}
             r_det = subprocess.run(
                 ["sh", str(prod_root / "upgrader" / "hot_deploy.sh"), "20261129-det", str(cand_bin)],
-                env=base_env, capture_output=True, text=True, timeout=10,
+                env=dict(base_env, AGY_HOT_DEPLOY_NO_SYSTEMD="1"), capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(r_det.returncode, 0, msg=f"stdout={r_det.stdout}\nstderr={r_det.stderr}")
             kv = dict(line.split("=", 1) for line in r_det.stdout.strip().splitlines() if "=" in line)
@@ -3182,6 +3182,389 @@ class UpgraderTest(unittest.TestCase):
         self.assertTrue((install_target / "upgrader" / "hot_deploy.sh").is_file())
         bdir = next((install_target / "backups").glob("upgrader-*-*"))
         self.assertEqual((bdir / "hot_deploy.sh").read_text(encoding="utf-8"), "# old-hot-deploy\n")
+
+    def test_hot_deploy_systemd_run_lock_handoff_fallback_and_install_modes(self):
+        import fcntl
+        import http.server
+        import shutil
+        import subprocess
+        import threading
+        import time
+
+        def init_prod_root(root_dir):
+            (root_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (root_dir / "upgrader").mkdir(parents=True, exist_ok=True)
+            (root_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (root_dir / "bin" / "agy-acp-gateway").write_text("live-gw-v1", encoding="utf-8")
+            agy_ver = root_dir / "data" / "agy" / "1.5.16-aaaa1111"
+            agy_ver.mkdir(parents=True, exist_ok=True)
+            (agy_ver / "agy-acp-900k").write_text("agy-bin", encoding="utf-8")
+            cur_link = root_dir / "data" / "agy" / "current"
+            if not cur_link.exists():
+                cur_link.symlink_to("1.5.16-aaaa1111")
+            for sname in ("gateway_release.sh", "hot_deploy.sh"):
+                dst = root_dir / "upgrader" / sname
+                dst.write_text((HERE / sname).read_text(encoding="utf-8"), encoding="utf-8")
+                dst.chmod(0o755)
+
+        prod_root = self.root / "prod-systemd-hot"
+        init_prod_root(prod_root)
+
+        cand_bin = self.root / "cand-gw-systemd"
+        cand_bin.write_text("candidate-gw-systemd-binary", encoding="utf-8")
+        cand_sha = self.m.sha256(cand_bin)
+
+        shim_dir = self.root / "shims-systemd"
+        shim_dir.mkdir()
+        systemd_run_log = self.root / "systemd-run-calls.jsonl"
+        live_image_id = "sha256:" + "b" * 64
+
+        (shim_dir / "sha256sum").write_text(
+            "#!/usr/bin/env python3\nimport hashlib, pathlib, sys\n"
+            "args = [a for a in sys.argv[1:] if not a.startswith('-')]\n"
+            "print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + args[0])\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "sha256sum").chmod(0o755)
+        (shim_dir / "curl").write_text(
+            "#!/usr/bin/env python3\nimport sys\nargs = sys.argv[1:]\n"
+            "url = [a for a in args if a.startswith('http://')][-1]\n"
+            "if '%{http_code}' in args: sys.stdout.write('401')\n"
+            "elif url.endswith('/v1/models'): sys.stdout.write('{\"data\":[{\"id\":\"gemini-3.8-flash\"}]}')\n"
+            "elif url.endswith('/v1beta/models'): sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-3.8-flash\"}]}')\n"
+            "elif url.endswith('/api/dashboard'): sys.stdout.write('{\"geminiPool\":{}}')\n"
+            "elif url.endswith('/api/upgrade'): sys.stdout.write('{\"enabled\":true}')\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "curl").chmod(0o755)
+        (shim_dir / "docker").write_text(
+            "#!/usr/bin/env python3\nimport os, subprocess, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['run', '--rm'] and 'sha256sum' in args:\n"
+            f"    print({cand_sha!r} + '  /app/bin/agy-acp-gateway')\n"
+            "elif args and args[0] == 'exec':\n"
+            "    env = dict(os.environ, AGY_API_KEYS='k-secret')\n"
+            "    i = 1\n"
+            "    while i < len(args) and args[i] == '-e':\n"
+            "        k, v = args[i + 1].split('=', 1); env[k] = v; i += 2\n"
+            "    i += 1; cmd = args[i:]\n"
+            "    if cmd[:2] == ['sha256sum', '/app/bin/agy-acp-gateway']:\n"
+            f"        print({cand_sha!r} + '  /app/bin/agy-acp-gateway')\n"
+            "    else:\n"
+            "        sys.exit(subprocess.run(cmd, env=env).returncode)\n"
+            "elif args and args[0] == 'inspect':\n"
+            "    if '{{.Image}}' in args:\n"
+            f"        print({live_image_id!r})\n"
+            "    else:\n"
+            "        print('startedAt=now image=local health=healthy restarts=0')\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "docker").chmod(0o755)
+
+        (shim_dir / "systemd-run").write_text(
+            "#!/usr/bin/env python3\n"
+            "import contextlib, fcntl, json, os, pathlib, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            f"with open({str(systemd_run_log)!r}, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write(json.dumps(args) + '\\n')\n"
+            "if '--version' in args:\n"
+            "    print('systemd 255 (255.4)')\n"
+            "    sys.exit(0)\n"
+            "unit_name = ''\n"
+            "workdir = ''\n"
+            "stdout_append = ''\n"
+            "stderr_append = ''\n"
+            "setenv_map = {}\n"
+            "i = 0\n"
+            "while i < len(args):\n"
+            "    a = args[i]\n"
+            "    if a == '--':\n"
+            "        i += 1\n"
+            "        break\n"
+            "    if not a.startswith('-'):\n"
+            "        break\n"
+            "    if a in ('--quiet', '--no-ask-password', '--collect'):\n"
+            "        i += 1\n"
+            "    elif a.startswith('--unit='):\n"
+            "        unit_name = a.split('=', 1)[1]; i += 1\n"
+            "    elif a in ('-u', '--unit'):\n"
+            "        unit_name = args[i + 1]; i += 2\n"
+            "    elif a.startswith('--working-directory='):\n"
+            "        workdir = a.split('=', 1)[1]; i += 1\n"
+            "    elif a == '--working-directory':\n"
+            "        workdir = args[i + 1]; i += 2\n"
+            "    elif a in ('-p', '--property') or a.startswith('--property='):\n"
+            "        prop = a.split('=', 1)[1] if '=' in a and a.startswith('--property=') else args[i + 1]\n"
+            "        i += 1 if a.startswith('--property=') else 2\n"
+            "        if prop.startswith('StandardOutput=append:'):\n"
+            "            stdout_append = prop.split('StandardOutput=append:', 1)[1]\n"
+            "        elif prop.startswith('StandardError=append:'):\n"
+            "            stderr_append = prop.split('StandardError=append:', 1)[1]\n"
+            "    elif a.startswith('--setenv='):\n"
+            "        kv = a.split('=', 1)[1]\n"
+            "        k, v = kv.split('=', 1)\n"
+            "        setenv_map[k] = v\n"
+            "        i += 1\n"
+            "    elif a in ('-E', '--setenv'):\n"
+            "        k, v = args[i + 1].split('=', 1)\n"
+            "        setenv_map[k] = v\n"
+            "        i += 2\n"
+            "    else:\n"
+            "        sys.stderr.write(f'unexpected systemd-run flag: {a}\\n')\n"
+            "        sys.exit(98)\n"
+            "cmd = args[i:]\n"
+            "if not (unit_name and workdir and stdout_append and stderr_append and cmd):\n"
+            "    sys.stderr.write('missing required systemd-run unit/workdir/stdio/cmd\\n')\n"
+            "    sys.exit(97)\n"
+            "lock_file = pathlib.Path(workdir) / 'upgrader' / 'state' / 'upgrade.lock'\n"
+            "with open(lock_file, 'a+', encoding='utf-8') as lock_f:\n"
+            "    try:\n"
+            "        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "    except BlockingIOError:\n"
+            "        sys.stderr.write('FD 9 upgrade.lock still held when systemd-run invoked\\n')\n"
+            "        sys.exit(99)\n"
+            "    finally:\n"
+            "        with contextlib.suppress(OSError):\n"
+            "            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)\n"
+            "child_env = {'HOME': os.environ.get('HOME', '/tmp'), **setenv_map}\n"
+            "with open(stdout_append, 'ab') as out_f, open(stderr_append, 'ab') as err_f:\n"
+            "    subprocess.Popen(\n"
+            "        cmd,\n"
+            "        cwd=workdir,\n"
+            "        env=child_env,\n"
+            "        stdin=subprocess.DEVNULL,\n"
+            "        stdout=out_f,\n"
+            "        stderr=err_f,\n"
+            "        start_new_session=True,\n"
+            "        close_fds=True,\n"
+            "    )\n"
+            "print(f'Running as unit: {unit_name}.service')\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "systemd-run").chmod(0o755)
+
+        root_shim_dir = self.root / "shims-root-id"
+        root_shim_dir.mkdir()
+        real_id = shutil.which("id") or "/usr/bin/id"
+        (root_shim_dir / "id").write_text(
+            "#!/usr/bin/env python3\nimport subprocess, sys\n"
+            "if sys.argv[1:] == ['-u']:\n"
+            "    print('0')\n"
+            "else:\n"
+            f"    sys.exit(subprocess.run([{real_id!r}, *sys.argv[1:]]).returncode)\n",
+            encoding="utf-8",
+        )
+        (root_shim_dir / "id").chmod(0o755)
+
+        def wait_for_release_and_unlock(res_file, lock_path):
+            for _ in range(100):
+                if res_file.exists():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(res_file.exists(), f"release result did not appear: {res_file}")
+            unlocked = False
+            for _ in range(100):
+                with open(lock_path, "a+", encoding="utf-8") as lf:
+                    try:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                        unlocked = True
+                        break
+                    except BlockingIOError:
+                        pass
+                time.sleep(0.05)
+            self.assertTrue(unlocked, f"upgrade.lock remained locked after {res_file}")
+
+        class SmokeSrv(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                b = json.dumps({"stop_reason": "end_turn", "content": [{"type": "text", "text": "OK"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), SmokeSrv)
+        gw_port = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("AGY_HOT_DEPLOY_NO_SYSTEMD", "AGY_HOT_DEPLOY_FORCE_SYSTEMD", "AGY_SYSTEMD_RUN_DIR")
+            }
+            base_env = dict(
+                clean_env,
+                PATH=f"{shim_dir}:{os.environ.get('PATH', '')}",
+                AGY_PROD_ROOT=str(prod_root),
+                AGY_GW_PORT=str(gw_port),
+                AGY_DASH_PORT=str(gw_port + 1),
+                AGY_PROD_CONTAINER="agy-acp-gateway",
+            )
+            lock_path = prod_root / "upgrader" / "state" / "upgrade.lock"
+
+            # 1a. AGY_HOT_DEPLOY_FORCE_SYSTEMD=1 fails fast when systemd-run is absent from PATH
+            nosysd_bin = self.root / "nosysd-bin"
+            nosysd_bin.mkdir()
+            for tool in ("sh", "dirname", "basename", "pwd", "mkdir", "chmod", "flock", "cp", "cut", "cat", "id", "python3"):
+                resolved = shutil.which(tool)
+                if resolved:
+                    (nosysd_bin / tool).symlink_to(resolved)
+            r_missing = subprocess.run(
+                ["sh", str(prod_root / "upgrader" / "hot_deploy.sh"), "20261129-missing-sysd", str(cand_bin)],
+                env=dict(base_env, PATH=str(nosysd_bin), AGY_HOT_DEPLOY_FORCE_SYSTEMD="1"),
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r_missing.returncode, 1)
+            self.assertIn("systemd-run", r_missing.stderr)
+            self.assertFalse((prod_root / "releases" / "20261129-missing-sysd").exists())
+
+            # 1b. AGY_HOT_DEPLOY_FORCE_SYSTEMD=1 launches transient systemd-run unit after releasing FD 9
+            systemd_run_log.write_text("", encoding="utf-8")
+            r_force = subprocess.run(
+                ["sh", str(prod_root / "upgrader" / "hot_deploy.sh"), "20261129-force-sysd", str(cand_bin)],
+                env=dict(base_env, AGY_HOT_DEPLOY_FORCE_SYSTEMD="1"),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_force.returncode, 0, msg=f"stdout={r_force.stdout}\nstderr={r_force.stderr}")
+            out_lines = [ln for ln in r_force.stdout.strip().splitlines() if ln]
+            self.assertTrue(all("=" in ln for ln in out_lines), f"non key=value stdout: {r_force.stdout}")
+            kv_force = dict(ln.split("=", 1) for ln in out_lines)
+            self.assertEqual(kv_force.get("mode"), "systemd-run")
+            self.assertTrue(kv_force.get("unit", "").startswith("agy-hotdeploy-20261129-force-sysd-"))
+            rel_force = prod_root / "releases" / "20261129-force-sysd"
+            self.assertEqual(kv_force.get("staged_dir"), str(rel_force.resolve()))
+            log_force = Path(kv_force["log_file"])
+            self.assertEqual(log_force.stat().st_mode & 0o777, 0o600)
+
+            wait_for_release_and_unlock(rel_force / "result", lock_path)
+            self.assertEqual((rel_force / "result").read_text(encoding="utf-8").strip(), "DEPLOYED_AND_VERIFIED")
+            self.assertGreater(log_force.stat().st_size, 0)
+
+            force_calls = [json.loads(ln) for ln in systemd_run_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(force_calls), 1)
+            f_argv = force_calls[0]
+            for expected_arg in (
+                "--quiet",
+                "--no-ask-password",
+                "--collect",
+                f"--unit={kv_force['unit']}",
+                f"--working-directory={prod_root.resolve()}",
+                f"StandardOutput=append:{log_force}",
+                f"StandardError=append:{log_force}",
+                f"--setenv=AGY_PROD_ROOT={prod_root.resolve()}",
+                f"--setenv=AGY_GW_PORT={gw_port}",
+                f"--setenv=AGY_DASH_PORT={gw_port + 1}",
+                "--setenv=AGY_PROD_CONTAINER=agy-acp-gateway",
+            ):
+                self.assertIn(expected_arg, f_argv)
+            self.assertTrue(any(a.startswith("--setenv=PATH=") for a in f_argv))
+            sh_idx = f_argv.index("/bin/sh")
+            self.assertEqual(f_argv[sh_idx + 1], "-c")
+            self.assertEqual(
+                f_argv[sh_idx + 3:],
+                ["sh", str(lock_path.resolve()), str((rel_force / "release.sh").resolve()), str((rel_force / "result").resolve())],
+            )
+
+            # 1c. Auto-detect as root (id -u == 0 + AGY_SYSTEMD_RUN_DIR dir, FORCE unset) + 160-char unit_slug cap
+            fake_sysd_run_dir = self.root / "fake-run-systemd-system"
+            fake_sysd_run_dir.mkdir()
+            long_rel = "20261129-auto-" + ("r" * 170)
+            systemd_run_log.write_text("", encoding="utf-8")
+            auto_env = dict(
+                base_env,
+                PATH=f"{root_shim_dir}:{shim_dir}:{os.environ.get('PATH', '')}",
+                AGY_SYSTEMD_RUN_DIR=str(fake_sysd_run_dir),
+            )
+            r_auto = subprocess.run(
+                ["sh", str(prod_root / "upgrader" / "hot_deploy.sh"), long_rel, str(cand_bin)],
+                env=auto_env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_auto.returncode, 0, msg=f"stdout={r_auto.stdout}\nstderr={r_auto.stderr}")
+            kv_auto = dict(ln.split("=", 1) for ln in r_auto.stdout.strip().splitlines() if "=" in ln)
+            self.assertEqual(kv_auto.get("mode"), "systemd-run")
+            self.assertTrue(kv_auto["unit"].startswith(f"agy-hotdeploy-{long_rel[:160]}-"))
+            self.assertNotIn(long_rel[:161], kv_auto["unit"])
+            log_auto = Path(kv_auto["log_file"])
+            self.assertEqual(log_auto.stat().st_mode & 0o777, 0o600)
+
+            rel_auto = prod_root / "releases" / long_rel
+            wait_for_release_and_unlock(rel_auto / "result", lock_path)
+            self.assertEqual((rel_auto / "result").read_text(encoding="utf-8").strip(), "DEPLOYED_AND_VERIFIED")
+            self.assertGreater(log_auto.stat().st_size, 0)
+
+            auto_calls = [json.loads(ln) for ln in systemd_run_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(auto_calls[0], ["--version"])
+            self.assertEqual(len(auto_calls), 2)
+
+            # 2. AGY_HOT_DEPLOY_NO_SYSTEMD=1 overrides systemd-run (shim NOT called), mode=detached, lock released after completion
+            systemd_run_log.write_text("", encoding="utf-8")
+            r_nosysd = subprocess.run(
+                ["sh", str(prod_root / "upgrader" / "hot_deploy.sh"), "20261129-no-sysd", str(cand_bin)],
+                env=dict(auto_env, AGY_HOT_DEPLOY_FORCE_SYSTEMD="1", AGY_HOT_DEPLOY_NO_SYSTEMD="1"),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_nosysd.returncode, 0, msg=f"stdout={r_nosysd.stdout}\nstderr={r_nosysd.stderr}")
+            self.assertEqual(systemd_run_log.read_text(encoding="utf-8"), "", "systemd-run shim must not be called when NO_SYSTEMD=1")
+            kv_nosysd = dict(ln.split("=", 1) for ln in r_nosysd.stdout.strip().splitlines() if "=" in ln)
+            self.assertEqual(kv_nosysd.get("mode"), "detached")
+            self.assertTrue(kv_nosysd.get("pid", "").isdigit(), f"expected numeric pid, got {kv_nosysd}")
+            rel_nosysd = prod_root / "releases" / "20261129-no-sysd"
+            wait_for_release_and_unlock(rel_nosysd / "result", lock_path)
+            self.assertEqual((rel_nosysd / "result").read_text(encoding="utf-8").strip(), "DEPLOYED_AND_VERIFIED")
+            with open(lock_path, "a+", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+            # 3. bundle.sh outputs 0755; strip all bundle files to 0644; install.sh restores 0755; direct exec succeeds
+            bundle_out = self.root / "bundle-modes"
+            r_bun = subprocess.run(
+                ["sh", str(HERE / "bundle.sh"), str(bundle_out)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_bun.returncode, 0, r_bun.stderr)
+            self.assertEqual((bundle_out / "install.sh").stat().st_mode & 0o777, 0o755)
+            for exec_name in ("agy_prod_upgrader.py", "gateway_release.sh", "hot_deploy.sh"):
+                self.assertEqual((bundle_out / "upgrader" / exec_name).stat().st_mode & 0o777, 0o755)
+
+            for p in bundle_out.rglob("*"):
+                if p.is_file() and not p.is_symlink():
+                    p.chmod(0o644)
+            self.assertEqual((bundle_out / "install.sh").stat().st_mode & 0o777, 0o644)
+            self.assertEqual((bundle_out / "upgrader" / "hot_deploy.sh").stat().st_mode & 0o777, 0o644)
+
+            install_root = self.root / "installed-prod"
+            init_prod_root(install_root)
+            for exec_name in ("gateway_release.sh", "hot_deploy.sh"):
+                (install_root / "upgrader" / exec_name).chmod(0o600)
+            sysd_dir = self.root / "installed-sysd"
+            sysd_dir.mkdir()
+            r_inst = subprocess.run(
+                ["sh", str(bundle_out / "install.sh")],
+                env=dict(clean_env, AGY_PROD_ROOT=str(install_root), AGY_SYSTEMD_DIR=str(sysd_dir), AGY_SKIP_SYSTEMCTL="1"),
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_inst.returncode, 0, msg=f"stdout={r_inst.stdout}\nstderr={r_inst.stderr}")
+            for exec_name in ("agy_prod_upgrader.py", "gateway_release.sh", "hot_deploy.sh"):
+                installed_script = install_root / "upgrader" / exec_name
+                self.assertEqual(installed_script.stat().st_mode & 0o777, 0o755, f"{exec_name} must be 0755 after install.sh")
+
+            hot_deploy_path = install_root / "upgrader" / "hot_deploy.sh"
+            r_direct = subprocess.run(
+                [str(hot_deploy_path), "20261129-direct-exec", str(cand_bin)],
+                env=dict(base_env, AGY_PROD_ROOT=str(install_root), AGY_HOT_DEPLOY_FORCE_SYSTEMD="1"),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_direct.returncode, 0, msg=f"stdout={r_direct.stdout}\nstderr={r_direct.stderr}")
+            kv_direct = dict(ln.split("=", 1) for ln in r_direct.stdout.strip().splitlines() if "=" in ln)
+            self.assertEqual(kv_direct.get("mode"), "systemd-run")
+            rel_direct = install_root / "releases" / "20261129-direct-exec"
+            wait_for_release_and_unlock(rel_direct / "result", install_root / "upgrader" / "state" / "upgrade.lock")
+            self.assertEqual((rel_direct / "result").read_text(encoding="utf-8").strip(), "DEPLOYED_AND_VERIFIED")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
