@@ -124,6 +124,10 @@ func toolSliceDataPtr(cat []ToolDef) *ToolDef {
 }
 
 type AcpProjectSession struct {
+	// Image labels are scoped to the ACP session that received the native attachments.
+	parkedImageSessionID string
+	parkedImageLabels    map[[32]byte]struct{}
+
 	mu                            sync.Mutex
 	ConvKey                       string
 	TenantKey                     string

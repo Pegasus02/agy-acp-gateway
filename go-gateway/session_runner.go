@@ -4029,6 +4029,8 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	isStandaloneComp := isStandaloneCompactionFromContext(ctx)
 	rolledOverFromParked := false
 	rolloverReason := ""
+	var imageHandoffMeta map[string]HibernatedCallMeta
+	imageHandoff := false
 	if hasParked {
 		if len(messages) == 0 {
 			s.HibernateWorker("aborted_parked_rollover", true)
@@ -4195,26 +4197,16 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 						if mmErr != nil {
 							return TurnResult{}, mmErr
 						}
-						if promptInFlight && toolResultsHaveImages(matched) {
-							// agy 1.5.x offloads MCP tools/call image blocks to `[Resource offloaded to %s]`
-							// without passing pixels to the model when ws-bridge disables read_file (#1828).
-							// Cleanly hibernate & roll over to a fresh ACP session/prompt so the model receives
-							// native ACP ImageContentBlock pixels without leaving a canceled step on the trajectory.
-							imgCount := 0
-							for _, tr := range matched {
-								imgCount += len(tr.Images)
-							}
-							LogEvent("PARKED_IMAGE_ROLLOVER", fmt.Sprintf("Rolling over parked MCP tool_result with %d image(s) to ACP ImageContentBlock prompt", imgCount), map[string]any{
-								"convKey":       s.ConvKey,
-								"oldSessionId":  oldSid,
-								"toolCallCount": len(matched),
-								"imageCount":    imgCount,
-							})
-							rolloverParked(
-								"rollover_aborted_tool",
-								"parked_tool_result_images",
-								fmt.Sprintf("Parked tool_result carries %d image(s); closing old session and rolling over to ACP ImageContentBlock prompt", imgCount),
-							)
+						if promptInFlight && toolResultsHaveImages(matched) && !s.referenceDeliveredToolImages(oldSid, matched) {
+							// agy may offload MCP images to a file the model cannot read.
+							// Transfer a novel image using the native ACP prompt attachment.
+							imageHandoff = true
+							s.mu.Lock()
+							s.recordHibernatedParkedCallsLocked()
+							s.mu.Unlock()
+							imageHandoffMeta = s.snapshotHibernatedParkedCalls()
+							rolloverParked("rollover_tool_result_images", "parked_tool_result_images",
+								"Transferring completed parked tool results with new images to a native ACP prompt")
 						} else {
 							if err := s.applyParkedResumeModelSelection(sel); err != nil {
 								return TurnResult{}, err
@@ -4596,13 +4588,30 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	}
 
 	hibCallMeta := s.snapshotHibernatedParkedCalls()
+	if imageHandoff {
+		hibCallMeta = imageHandoffMeta
+	}
 	promptBuildCtx := withHibernatedCallMeta(ctx, hibCallMeta)
+	buildBlocks := func(buildCtx context.Context, unseen []map[string]any, rollover bool, transcriptCap int, model *ModelInfo) ([]map[string]any, error) {
+		if imageHandoff {
+			buildCtx = promptBuildCtx
+			const imageHandoffHistoryBytes = 32 * 1024
+			if transcriptCap <= 0 || transcriptCap > imageHandoffHistoryBytes {
+				transcriptCap = imageHandoffHistoryBytes
+			}
+		}
+		blocks, err := resolveAndBuildPromptBlocks(buildCtx, GlobalImageFetcher, unseen, rollover, messages, transcriptCap, model)
+		if err == nil && imageHandoff {
+			blocks = labelParkedToolImages(blocks)
+		}
+		return blocks, err
+	}
 	prePlan := buildPrePlan()
 	var preUnseen []map[string]any
 	if prePlan.msgCnt < len(messages) {
 		preUnseen = messages[prePlan.msgCnt:]
 	}
-	rawPromptBlocks, mmErr := resolveAndBuildPromptBlocks(promptBuildCtx, GlobalImageFetcher, preUnseen, prePlan.useRollover, messages, prePlan.transcriptCap, ModelOrDefault(prePlan.curModel))
+	rawPromptBlocks, mmErr := buildBlocks(promptBuildCtx, preUnseen, prePlan.useRollover, prePlan.transcriptCap, ModelOrDefault(prePlan.curModel))
 	if mmErr != nil {
 		return TurnResult{}, mmErr
 	}
@@ -5066,7 +5075,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	curModelInfo := ModelOrDefault(curModel)
 	postUseRollover := isRollover || rolledOverFromParked || hibFallbackRollover || isMidColdStart
 	if msgCnt != prePlan.msgCnt || postUseRollover != prePlan.useRollover || curModelInfo.ID != prePlan.curModel {
-		rawPromptBlocks, mmErr = resolveAndBuildPromptBlocks(promptBuildCtx, GlobalImageFetcher, unseen, postUseRollover, messages, curModelInfo.TranscriptChars, curModelInfo)
+		rawPromptBlocks, mmErr = buildBlocks(promptBuildCtx, unseen, postUseRollover, curModelInfo.TranscriptChars, curModelInfo)
 		if mmErr != nil {
 			return TurnResult{}, mmErr
 		}
@@ -5250,7 +5259,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 			transcriptCap = curModelInfo.TranscriptChars
 			msgCnt = 0
 			s.mu.Unlock()
-			retryBlocks, rbErr := resolveAndBuildPromptBlocks(ctx, GlobalImageFetcher, messages, true, messages, transcriptCap, curModelInfo)
+			retryBlocks, rbErr := buildBlocks(ctx, messages, true, transcriptCap, curModelInfo)
 			if rbErr != nil {
 				return TurnResult{}, rbErr
 			}
@@ -5323,7 +5332,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 				s.mu.Lock()
 				newSid := s.SessionID
 				s.mu.Unlock()
-				retryBlocks, rbErr := resolveAndBuildPromptBlocks(ctx, GlobalImageFetcher, messages, true, messages, transcriptCap, curModelInfo)
+				retryBlocks, rbErr := buildBlocks(ctx, messages, true, transcriptCap, curModelInfo)
 				if rbErr != nil {
 					return TurnResult{}, rbErr
 				}
@@ -5565,7 +5574,11 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 			}
 		}
 	}
-	return s.finalizeCompletedTurn(ctx, res, turnStart, firstDeltaNs.Load(), messages, currentFirstFp, isCompactionReq, sid, mode, rolloverReason)
+	result, err := s.finalizeCompletedTurn(ctx, res, turnStart, firstDeltaNs.Load(), messages, currentFirstFp, isCompactionReq, sid, mode, rolloverReason)
+	if imageHandoff && err == nil {
+		s.rememberParkedToolImages(sid, promptBlocks)
+	}
+	return result, err
 }
 
 // consumeToolCatalogLocked updates the session's active tool whitelist in-place and returns any

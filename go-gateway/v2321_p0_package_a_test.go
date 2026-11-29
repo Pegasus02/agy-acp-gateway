@@ -145,6 +145,45 @@ func TestV2321A1ParkedToolResultImageDeliveredViaACP(t *testing.T) {
 	if code3 != http.StatusOK || !strings.Contains(raw3, "FAKE_OK") {
 		t.Fatalf("turn 3 follow-up failed: %d %s", code3, raw3)
 	}
+	_, sessionID, ok := strings.Cut(asst2Text, "sid=")
+	if !ok || strings.TrimSpace(sessionID) == "" {
+		t.Fatalf("missing ACP session ID in image response: %s", raw2)
+	}
+	msgs := append(turn3Msgs, map[string]any{"role": "assistant", "content": "FAKE_OK"})
+	for i := 0; i < 3; i++ {
+		msgs = append(msgs, map[string]any{"role": "user", "content": "[FAKE_TOOL_CALL_IMAGE_VERIFY] [FAKE_REPEAT_IMAGE_READ] take the same screenshot"})
+		code, call, raw := post(msgs)
+		if code != http.StatusOK || call["stop_reason"] != "tool_use" {
+			t.Fatalf("repeat %d did not park a tool: %d %s", i, code, raw)
+		}
+		var toolBlock map[string]any
+		for _, item := range call["content"].([]any) {
+			if block, ok := item.(map[string]any); ok && block["type"] == "tool_use" {
+				toolBlock = block
+				break
+			}
+		}
+		if toolBlock == nil {
+			t.Fatal("missing repeated tool call")
+		}
+		payload := []map[string]any{
+			{"type": "text", "text": "screenshot captured"},
+			{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": validPNG}},
+		}
+		want := "MCP_IMAGE_REFERENCE_OK sid=" + sessionID
+		if i == 2 {
+			payload = payload[:1]
+			want = "MCP_NO_IMAGE_RETURNED"
+		}
+		msgs = append(msgs, map[string]any{"role": "assistant", "content": []any{toolBlock}},
+			map[string]any{"role": "user", "content": []map[string]any{{"type": "tool_result", "tool_use_id": toolBlock["id"], "content": payload}}})
+		code, result, raw := post(msgs)
+		if code != http.StatusOK || result["stop_reason"] != "end_turn" || !strings.Contains(raw, want) {
+			t.Fatalf("repeat %d did not resume as expected: want %q, got %d %s", i, want, code, raw)
+		}
+		msgs = append(msgs, map[string]any{"role": "assistant", "content": result["content"]})
+	}
+
 }
 
 // --- A2 (#1091/#1794): Transient mid-session 401 retry & account scheduler grace cooldown ---
