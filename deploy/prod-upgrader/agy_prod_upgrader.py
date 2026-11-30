@@ -81,6 +81,9 @@ VALID_PROXY_PRESET_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 EXCLUDED_DOCKER_NETWORKS = {"bridge", "host", "none"}
 _URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@\"'<>:]*):([^/\s@\"'<>]+)@")
 _URL_USER_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@\"'<>:]+)@")
+_PROBE_TOKEN_RE = re.compile(r"agy-probe-[A-Za-z0-9_-]{8,}")
+_PROBE_TOKEN_EXACT_RE = re.compile(r"agy-probe-[0-9a-f]{32,128}")
+_DASH_PW_CONFIG_MARKER = "__AGY_DASH_PW_CONFIGURED__"
 _RUNTIME_SECRETS = set()
 _G4_ATTEMPT_IDX = contextvars.ContextVar("g4_attempt_idx", default=None)
 
@@ -130,6 +133,7 @@ def redact_secrets(text, extra_secrets=None):
     s = str(text)
     s = _URL_CRED_RE.sub(r"\1\2:***@", s)
     s = _URL_USER_RE.sub(r"\1***@", s)
+    s = _PROBE_TOKEN_RE.sub("***", s)
     secrets_set = set(_RUNTIME_SECRETS)
     if extra_secrets:
         for sec in extra_secrets:
@@ -477,16 +481,90 @@ def gateway_key():
     return key
 
 
+def _read_safe_probe_token():
+    probe_path = PUBLIC / "probe.token"
+    if not _is_safe_data_file(probe_path):
+        return ""
+    fd = -1
+    try:
+        fd = os.open(str(probe_path), os.O_RDONLY | os.O_NOFOLLOW)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
+            return ""
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw = f.read(257)
+        if len(raw) > 256:
+            return ""
+        tok = raw.decode("utf-8").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    if not _PROBE_TOKEN_EXACT_RE.fullmatch(tok):
+        return ""
+    _register_secret(tok)
+    return tok
+
+
+def dashboard_key(fallback=None):
+    tok = _read_safe_probe_token()
+    if tok:
+        return tok
+    try:
+        r = run(
+            [
+                "docker", "exec", CONTAINER, "sh", "-c",
+                'pw_env=$(printf "%s\\n" "${AGY_DASHBOARD_PASSWORD:-}" | tr -d "\\r" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//" | head -n 1); '
+                'case "$pw_env" in ""|\\#*) pw_env="" ;; esac; '
+                'pw_file=$(printf "%s\\n" "${AGY_DASHBOARD_PASSWORD_FILE:-}" | tr -d "\\r" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//" | head -n 1); '
+                'if [ -n "$pw_env" ] || [ -n "$pw_file" ]; then '
+                f'printf "%s\\n" "{_DASH_PW_CONFIG_MARKER}"; '
+                'if [ -n "$pw_env" ]; then printf "%s\\n" "$pw_env"; fi; '
+                'if [ -n "$pw_file" ] && [ -r "$pw_file" ] && [ ! -d "$pw_file" ]; then cat "$pw_file"; fi; '
+                'fi',
+            ],
+            timeout=15,
+            check=False,
+        )
+        if r.returncode == 0:
+            configured = False
+            for raw_line in (r.stdout or "").splitlines():
+                s = raw_line.strip()
+                if not s:
+                    continue
+                if s == _DASH_PW_CONFIG_MARKER:
+                    configured = True
+                    continue
+                if s.startswith("#"):
+                    continue
+                if s.lower().startswith("sha256:"):
+                    configured = True
+                    continue
+                _register_secret(s)
+                return s
+            if configured:
+                return ""
+    except Exception:  # noqa: BLE001
+        pass
+    return fallback() if callable(fallback) else (fallback or "")
+
+
 def fetch_gateway_agent_mode(timeout=5) -> str:
     """Query live gateway agentModeConfig from loopback DASH_PORT /api/upgrade (never reads .env)."""
     try:
-        key = gateway_key()
+        key = dashboard_key(gateway_key)
         headers = {"x-api-key": key} if key else {}
         req = urllib.request.Request(f"http://127.0.0.1:{DASH_PORT}/api/upgrade", headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             if getattr(r, "status", 200) != 200:
                 return "unknown"
             doc = json.loads(r.read())
+    except urllib.error.HTTPError as exc:
+        with contextlib.closing(exc):
+            return "unknown"
     except Exception:  # noqa: BLE001
         return "unknown"
     if not isinstance(doc, dict):
@@ -1314,7 +1392,7 @@ def fetch_pool_view():
     """Per-account Gemini quota, cooldown, and monitor state from the live gateway dashboard.
     Returns {} when unavailable (then the static order is used)."""
     try:
-        key = gateway_key()
+        key = dashboard_key(gateway_key)
     except Exception:  # noqa: BLE001
         key = ""
     try:
@@ -1322,6 +1400,9 @@ def fetch_pool_view():
         req = urllib.request.Request(f"http://127.0.0.1:{DASH_PORT}/api/dashboard", headers=headers)
         with urllib.request.urlopen(req, timeout=60) as r:
             d = json.loads(r.read())
+    except urllib.error.HTTPError as exc:
+        with contextlib.closing(exc):
+            return {}
     except Exception:  # noqa: BLE001
         return {}
     return parse_pool_view(d)
@@ -2249,10 +2330,14 @@ def switch_current(target_dir):
 def engine_info(key):
     """Live engine state from the gateway (engine.json is only written when an engine starts)."""
     try:
-        headers = {"x-api-key": key} if key else {}
+        dash_cred = dashboard_key(key)
+        headers = {"x-api-key": dash_cred} if dash_cred else {}
         req = urllib.request.Request(f"http://127.0.0.1:{DASH_PORT}/api/upgrade", headers=headers)
         with urllib.request.urlopen(req, timeout=10) as r:
             return json.loads(r.read()).get("engine") or {}
+    except urllib.error.HTTPError as exc:
+        with contextlib.closing(exc):
+            return {}
     except Exception:
         return {}
 

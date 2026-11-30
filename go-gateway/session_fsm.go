@@ -104,7 +104,9 @@ func (s *AcpProjectSession) beginCloseLocked(doneCh chan struct{}) {
 	s.SessionID = ""
 	s.PromptInFlight = false
 	s.PendingThoughtLevel = ""
-	s.activeTurnToolChoice = TurnToolChoice{}
+	if !s.IsBusy {
+		s.activeTurnToolChoice = TurnToolChoice{}
+	}
 	s.reportedToolCalls = nil
 	s.ParkedSince = time.Time{}
 	s.syncPhaseLocked()

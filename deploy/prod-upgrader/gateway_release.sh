@@ -198,30 +198,76 @@ fi
 test "$(docker exec agy-acp-gateway sha256sum /app/bin/agy-acp-gateway | cut -d ' ' -f1)" = "$GW_SHA"
 
 docker exec -e HOST_GW_PORT="$GW_PORT" -e HOST_DASH_PORT="$DASH_PORT" agy-acp-gateway sh -ec '
+  trim_one() {
+    printf "%s\n" "$1" | tr -d "\r" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//" | head -n 1
+  }
   key=""
   if [ -n "${AGY_API_KEYS:-}" ]; then
-    key=$(printf "%s\n" "$AGY_API_KEYS" | tr "," "\n" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//" | grep -v "^$" | grep -v "^#" | head -n 1 || true)
+    key=$(printf "%s\n" "$AGY_API_KEYS" | tr "," "\n" | tr -d "\r" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//" | grep -v "^$" | grep -v "^#" | head -n 1 || true)
   fi
-  if [ -z "$key" ] && [ -n "${AGY_API_KEYS_FILE:-}" ] && [ -r "$AGY_API_KEYS_FILE" ]; then
-    key=$(sed "s/^[[:space:]]*//;s/[[:space:]]*$//" "$AGY_API_KEYS_FILE" | grep -v "^$" | grep -v "^#" | head -n 1 || true)
+  keys_file=$(trim_one "${AGY_API_KEYS_FILE:-}")
+  if [ -z "$key" ] && [ -n "$keys_file" ] && [ -r "$keys_file" ]; then
+    key=$(tr -d "\r" < "$keys_file" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//" | grep -v "^$" | grep -v "^#" | head -n 1 || true)
+  fi
+  pw_env=$(trim_one "${AGY_DASHBOARD_PASSWORD:-}")
+  pw_file=$(trim_one "${AGY_DASHBOARD_PASSWORD_FILE:-}")
+  dash_pw_configured=0
+  if [ -n "$pw_env" ] || [ -n "$pw_file" ]; then
+    dash_pw_configured=1
+  fi
+  dash_auth_configured=0
+  if [ "$dash_pw_configured" -eq 1 ] || [ -n "$key" ] || [ -n "$keys_file" ]; then
+    dash_auth_configured=1
+  fi
+  dash_key=""
+  if [ -n "$pw_env" ]; then
+    case "$pw_env" in
+      [Ss][Hh][Aa]256:*) ;;
+      *) dash_key="$pw_env" ;;
+    esac
+  fi
+  if [ -z "$dash_key" ] && [ -n "$pw_file" ] && [ -r "$pw_file" ] && [ ! -d "$pw_file" ]; then
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+      line=$(trim_one "$raw_line")
+      case "$line" in
+        ""|\#*|[Ss][Hh][Aa]256:*) continue ;;
+        *) dash_key="$line"; break ;;
+      esac
+    done < "$pw_file"
+  fi
+  if [ -z "$dash_key" ]; then
+    pf="${AGY_UPGRADE_DIR:-$(dirname "${AGY_STATE_DB:-/data/gateway.db}")/upgrade}/probe.token"
+    if [ -f "$pf" ] && [ ! -L "$pf" ] && [ -r "$pf" ]; then
+      ptok=$(tr -d "\r" < "$pf" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//" | grep -v "^$" || true)
+      case "$ptok" in
+        *[[:space:]]*) ;;
+        agy-probe-*) dash_key="$ptok" ;;
+      esac
+    fi
+  fi
+  if [ -z "$dash_key" ] && [ "$dash_pw_configured" -eq 0 ]; then
+    dash_key="$key"
   fi
   gw_port=${AGY_GW_PORT:-${GW_PORT:-$HOST_GW_PORT}}
   dash_port=${AGY_DASH_PORT:-${DASH_PORT:-$HOST_DASH_PORT}}
   api_get() {
-    hdr=$1; url=$2; tmo=$3
-    if [ -n "$key" ]; then
-      curl -fsS --max-time "$tmo" "$url" -H "$hdr: $key"
+    hdr=$1; url=$2; tmo=$3; cred=$4
+    if [ -n "$cred" ]; then
+      curl -fsS --max-time "$tmo" "$url" -H "$hdr: $cred"
     else
       curl -fsS --max-time "$tmo" "$url"
     fi
   }
-  api_get "x-api-key" "http://127.0.0.1:${gw_port}/v1/models" 10 | grep -q "\"gemini-"
-  api_get "x-goog-api-key" "http://127.0.0.1:${gw_port}/v1beta/models" 10 | grep -q "\"models/gemini-"
-  api_get "x-api-key" "http://127.0.0.1:${dash_port}/api/dashboard" 30 | grep -q "\"geminiPool\""
-  if [ -n "$key" ]; then
-    api_get "x-api-key" "http://127.0.0.1:${dash_port}/api/upgrade" 10 | grep -q "\"enabled\":true"
+  if [ "$dash_auth_configured" -eq 1 ]; then
+    test "$(curl -sS -o /dev/null -w "%{http_code}" --max-time 5 "http://127.0.0.1:${dash_port}/api/upgrade")" = 401
+  fi
+  api_get "x-api-key" "http://127.0.0.1:${gw_port}/v1/models" 10 "$key" | grep -q "\"gemini-"
+  api_get "x-goog-api-key" "http://127.0.0.1:${gw_port}/v1beta/models" 10 "$key" | grep -q "\"models/gemini-"
+  api_get "x-api-key" "http://127.0.0.1:${dash_port}/api/dashboard" 30 "$dash_key" | grep -q "\"geminiPool\""
+  if [ "$dash_auth_configured" -eq 1 ]; then
+    api_get "x-api-key" "http://127.0.0.1:${dash_port}/api/upgrade" 10 "$dash_key" | grep -q "\"enabled\":true"
   else
-    api_get "x-api-key" "http://127.0.0.1:${dash_port}/api/upgrade" 10 | grep -q "\"enabled\":"
+    api_get "x-api-key" "http://127.0.0.1:${dash_port}/api/upgrade" 10 "$dash_key" | grep -q "\"enabled\":"
   fi
 '
 

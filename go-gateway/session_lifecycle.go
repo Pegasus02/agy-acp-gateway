@@ -124,7 +124,10 @@ func toolSliceDataPtr(cat []ToolDef) *ToolDef {
 }
 
 type AcpProjectSession struct {
-	mu                            sync.Mutex
+	mu sync.Mutex
+	// Image labels are scoped to the ACP session that received the native attachments.
+	parkedImageSessionID          string
+	parkedImageLabels             map[[32]byte]struct{}
 	ConvKey                       string
 	TenantKey                     string
 	Cwd                           string
@@ -1446,6 +1449,7 @@ func (s *AcpProjectSession) supersedeAsCompactionTarget(sid string, markSidRollo
 	}
 	s.HibernatedSessionID = ""
 	s.clearHibernatedParkedCallsLocked()
+	s.clearParkedToolImagesLocked()
 	s.InitialAppendPrompt = ""
 	s.SessionAgentMode = ""
 	s.lastCompletedReqFp = ""
@@ -1572,6 +1576,7 @@ func (s *AcpProjectSession) hibernateWorker(reason string, force bool, expectSid
 	keepResumeState := (!force ||
 		strings.HasPrefix(reason, "reap_orphan_parked") ||
 		reason == "parked_tier_degrade" ||
+		reason == "parked_image_handoff" ||
 		reason == "compaction_pending_preempt" ||
 		reason == "compaction_pending_relay_pause" ||
 		isMemoryGovernorHibernateReason(reason)) &&
@@ -1596,9 +1601,11 @@ func (s *AcpProjectSession) hibernateWorker(reason string, force bool, expectSid
 		}
 		clearedTurn = s.activeTurn
 		s.activeTurn = nil
-		s.activeTurnReqFp = ""
-		s.activeReqCancel = nil
-		s.coalesceHandoff = false
+		if !s.IsBusy {
+			s.activeTurnReqFp = ""
+			s.activeReqCancel = nil
+			s.coalesceHandoff = false
+		}
 		if !s.IsBusy && !s.turnClaimed && s.activeCompactionTarget != nil {
 			releasedRefs = append(releasedRefs, s.activeCompactionTarget)
 			s.activeCompactionTarget = nil
@@ -1660,6 +1667,7 @@ func (s *AcpProjectSession) hibernateWorker(reason string, force bool, expectSid
 	} else {
 		s.HibernatedSessionID = ""
 		s.clearHibernatedParkedCallsLocked()
+		s.clearParkedToolImagesLocked()
 		s.InitialAppendPrompt = ""
 		s.lastCompletedReqFp = ""
 		s.lastCompletedResult = TurnResult{}
@@ -2504,6 +2512,7 @@ func (s *AcpProjectSession) ensureBooted(toolsCatalog []ToolDef, thoughtLevel st
 			s.mu.Lock()
 			s.HibernatedSessionID = ""
 			s.clearHibernatedParkedCallsLocked()
+			s.clearParkedToolImagesLocked()
 			s.LastWakeMethod = ""
 			s.MessageCount = 0
 			s.lastTurnAssistant = false
@@ -2821,6 +2830,7 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 	s.SessionID = ""
 	s.HibernatedSessionID = ""
 	s.clearHibernatedParkedCallsLocked()
+	s.clearParkedToolImagesLocked()
 	s.ForceRolloverNext = false
 	s.ForceRolloverReason = ""
 	s.lastCompactedAt = time.Time{}
@@ -2900,6 +2910,7 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 	s.SessionID = parsedNew.SessionID
 	s.HibernatedSessionID = ""
 	s.clearHibernatedParkedCallsLocked()
+	s.clearParkedToolImagesLocked()
 	s.InitialSystemText = s.SystemText
 	s.InitialAppendPrompt = appendPrompt
 	s.SessionAgentMode = activeMode

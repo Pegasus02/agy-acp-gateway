@@ -24,6 +24,10 @@ import (
 var fakeAcpBin string
 
 func TestMain(m *testing.M) {
+	os.Exit(runTestMain(m))
+}
+
+func runTestMain(m *testing.M) int {
 	tmpDir, err := os.MkdirTemp("", "agw-test-*")
 	if err != nil {
 		panic(err)
@@ -47,6 +51,7 @@ func TestMain(m *testing.M) {
 	}
 
 	os.Setenv("AGY_ACP_BIN", fakeAcpBin)
+	os.Setenv("AGY_QUOTA_BIN", fakeAcpBin)
 	os.Setenv("AGY_PURE_API_HOME", filepath.Join(tmpDir, "pure-api-home"))
 	os.Setenv("AGY_GW_LOG", filepath.Join(tmpDir, "gateway.log"))
 	os.Setenv("AGY_STATE_DB", filepath.Join(tmpDir, "gateway.db"))
@@ -59,7 +64,7 @@ func TestMain(m *testing.M) {
 	GlobalEngine.StopEngine()
 	StopImageGenEngine()
 	StopMediaRelayEngine()
-	os.Exit(code)
+	return code
 }
 
 func TestTruncateRunesUTF8Safety(t *testing.T) {

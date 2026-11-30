@@ -3434,6 +3434,14 @@ func toolResultsHaveImages(trs []ToolResultInput) bool {
 	return false
 }
 
+func countToolResultImages(trs []ToolResultInput) int {
+	n := 0
+	for _, tr := range trs {
+		n += len(tr.Images)
+	}
+	return n
+}
+
 func promptBlocksContainImage(blocks []map[string]any) bool {
 	for _, blk := range blocks {
 		if blk == nil {
@@ -4029,6 +4037,8 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	isStandaloneComp := isStandaloneCompactionFromContext(ctx)
 	rolledOverFromParked := false
 	rolloverReason := ""
+	var imageHandoffMeta map[string]HibernatedCallMeta
+	imageHandoff := false
 	if hasParked {
 		if len(messages) == 0 {
 			s.HibernateWorker("aborted_parked_rollover", true)
@@ -4195,27 +4205,39 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 						if mmErr != nil {
 							return TurnResult{}, mmErr
 						}
-						if promptInFlight && toolResultsHaveImages(matched) {
-							// agy 1.5.x offloads MCP tools/call image blocks to `[Resource offloaded to %s]`
-							// without passing pixels to the model when ws-bridge disables read_file (#1828).
-							// Cleanly hibernate & roll over to a fresh ACP session/prompt so the model receives
-							// native ACP ImageContentBlock pixels without leaving a canceled step on the trajectory.
-							imgCount := 0
-							for _, tr := range matched {
-								imgCount += len(tr.Images)
+						matchedImageCount := countToolResultImages(matched)
+						if promptInFlight && matchedImageCount > 0 {
+							if s.referenceDeliveredToolImages(oldSid, matched) {
+								LogEvent("PARKED_IMAGE_REFERENCE_REUSE", "Reusing previously delivered session image attachment(s) for parked MCP tool result", map[string]any{
+									"convKey":       s.ConvKey,
+									"sessionId":     oldSid,
+									"toolCallCount": len(matched),
+									"imageCount":    matchedImageCount,
+								})
+							} else {
+								// agy may offload MCP images to a file the model cannot read.
+								// Transfer a novel image using the native ACP prompt attachment.
+								imageHandoff = true
+								s.mu.Lock()
+								s.recordHibernatedParkedCallsLocked()
+								s.mu.Unlock()
+								imageHandoffMeta = s.snapshotHibernatedParkedCalls()
+								if !s.HibernateWorker("parked_image_handoff", true) {
+									return TurnResult{}, fmt.Errorf("could not suspend parked prompt for image handoff")
+								}
+								if after := s.snapshotHibernatedParkedCalls(); len(after) > 0 {
+									imageHandoffMeta = after
+								}
+								LogEvent("PARKED_IMAGE_HANDOFF", "Suspending parked MCP prompt to deliver novel tool result image(s) via native attachment", map[string]any{
+									"convKey":       s.ConvKey,
+									"sessionId":     oldSid,
+									"toolCallCount": len(matched),
+									"imageCount":    matchedImageCount,
+								})
+								hasParked = false
 							}
-							LogEvent("PARKED_IMAGE_ROLLOVER", fmt.Sprintf("Rolling over parked MCP tool_result with %d image(s) to ACP ImageContentBlock prompt", imgCount), map[string]any{
-								"convKey":       s.ConvKey,
-								"oldSessionId":  oldSid,
-								"toolCallCount": len(matched),
-								"imageCount":    imgCount,
-							})
-							rolloverParked(
-								"rollover_aborted_tool",
-								"parked_tool_result_images",
-								fmt.Sprintf("Parked tool_result carries %d image(s); closing old session and rolling over to ACP ImageContentBlock prompt", imgCount),
-							)
-						} else {
+						}
+						if hasParked {
 							if err := s.applyParkedResumeModelSelection(sel); err != nil {
 								return TurnResult{}, err
 							}
@@ -4596,13 +4618,30 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	}
 
 	hibCallMeta := s.snapshotHibernatedParkedCalls()
+	if imageHandoff {
+		hibCallMeta = imageHandoffMeta
+	}
 	promptBuildCtx := withHibernatedCallMeta(ctx, hibCallMeta)
+	buildBlocks := func(buildCtx context.Context, unseen []map[string]any, rollover bool, transcriptCap int, model *ModelInfo) ([]map[string]any, error) {
+		if imageHandoff {
+			buildCtx = promptBuildCtx
+			const imageHandoffHistoryBytes = 512 * 1024
+			if transcriptCap <= 0 || transcriptCap > imageHandoffHistoryBytes {
+				transcriptCap = imageHandoffHistoryBytes
+			}
+		}
+		blocks, err := resolveAndBuildPromptBlocks(buildCtx, GlobalImageFetcher, unseen, rollover, messages, transcriptCap, model)
+		if err == nil && imageHandoff {
+			blocks = labelParkedToolImages(blocks)
+		}
+		return blocks, err
+	}
 	prePlan := buildPrePlan()
 	var preUnseen []map[string]any
 	if prePlan.msgCnt < len(messages) {
 		preUnseen = messages[prePlan.msgCnt:]
 	}
-	rawPromptBlocks, mmErr := resolveAndBuildPromptBlocks(promptBuildCtx, GlobalImageFetcher, preUnseen, prePlan.useRollover, messages, prePlan.transcriptCap, ModelOrDefault(prePlan.curModel))
+	rawPromptBlocks, mmErr := buildBlocks(promptBuildCtx, preUnseen, prePlan.useRollover, prePlan.transcriptCap, ModelOrDefault(prePlan.curModel))
 	if mmErr != nil {
 		return TurnResult{}, mmErr
 	}
@@ -4945,6 +4984,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 					s.SessionID = ""
 					s.HibernatedSessionID = ""
 					s.clearHibernatedParkedCallsLocked()
+					s.clearParkedToolImagesLocked()
 					s.ForceRolloverNext = false
 					s.ForceRolloverReason = ""
 					s.MessageCount = 0
@@ -5066,7 +5106,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	curModelInfo := ModelOrDefault(curModel)
 	postUseRollover := isRollover || rolledOverFromParked || hibFallbackRollover || isMidColdStart
 	if msgCnt != prePlan.msgCnt || postUseRollover != prePlan.useRollover || curModelInfo.ID != prePlan.curModel {
-		rawPromptBlocks, mmErr = resolveAndBuildPromptBlocks(promptBuildCtx, GlobalImageFetcher, unseen, postUseRollover, messages, curModelInfo.TranscriptChars, curModelInfo)
+		rawPromptBlocks, mmErr = buildBlocks(promptBuildCtx, unseen, postUseRollover, curModelInfo.TranscriptChars, curModelInfo)
 		if mmErr != nil {
 			return TurnResult{}, mmErr
 		}
@@ -5128,6 +5168,9 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 		isCompactionReq:        isCompactionReq,
 		isStandaloneCompaction: isStandaloneComp,
 	})
+	s.mu.Lock()
+	s.activeTurnToolChoice = turnDir.ToolChoice
+	s.mu.Unlock()
 	res, err := s.executePromptOrParkWithRetry(execCtx, promptBlocks, onDelta, 0)
 	s.mu.Lock()
 	s.allowWafFastCancel = false
@@ -5153,7 +5196,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 				s.mu.Lock()
 				newSid := s.SessionID
 				s.mu.Unlock()
-				rebuilt, rbErr := resolveAndBuildPromptBlocks(ctx, GlobalImageFetcher, unseen, isMidColdStart, messages, transcriptCap, curModelInfo)
+				rebuilt, rbErr := buildBlocks(ctx, unseen, isMidColdStart, transcriptCap, curModelInfo)
 				if rbErr != nil {
 					return TurnResult{}, rbErr
 				}
@@ -5179,10 +5222,13 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 					err = nil
 					isFastCancelled = false
 					sid = newSid
+					promptBlocks = rebuilt
 					mode = "waf_autobisect_recovery"
 					rolloverReason = "rollover_waf_healed"
 				} else {
 					err = retryErr
+					sid = newSid
+					promptBlocks = rebuilt
 					isFastCancelled = false
 				}
 			}
@@ -5221,6 +5267,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 		s.SessionID = ""
 		s.HibernatedSessionID = ""
 		s.clearHibernatedParkedCallsLocked()
+		s.clearParkedToolImagesLocked()
 		s.ForceRolloverNext = false
 		s.ForceRolloverReason = ""
 		s.MessageCount = 0
@@ -5250,7 +5297,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 			transcriptCap = curModelInfo.TranscriptChars
 			msgCnt = 0
 			s.mu.Unlock()
-			retryBlocks, rbErr := resolveAndBuildPromptBlocks(ctx, GlobalImageFetcher, messages, true, messages, transcriptCap, curModelInfo)
+			retryBlocks, rbErr := buildBlocks(ctx, messages, true, transcriptCap, curModelInfo)
 			if rbErr != nil {
 				return TurnResult{}, rbErr
 			}
@@ -5323,7 +5370,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 				s.mu.Lock()
 				newSid := s.SessionID
 				s.mu.Unlock()
-				retryBlocks, rbErr := resolveAndBuildPromptBlocks(ctx, GlobalImageFetcher, messages, true, messages, transcriptCap, curModelInfo)
+				retryBlocks, rbErr := buildBlocks(ctx, messages, true, transcriptCap, curModelInfo)
 				if rbErr != nil {
 					return TurnResult{}, rbErr
 				}
@@ -5354,6 +5401,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 					})
 					res = retryRes
 					sid = newSid
+					promptBlocks = retryBlocks
 					mode = "argon_degraded_recovery"
 					rolloverReason = "rollover_degraded"
 				} else if isSoftDetachedErr(retryErr) {
@@ -5491,7 +5539,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 				s.mu.Lock()
 				newSid := s.SessionID
 				s.mu.Unlock()
-				retryBlocks, rbErr := resolveAndBuildPromptBlocks(ctx, GlobalImageFetcher, messages, true, messages, transcriptCap, curModelInfo)
+				retryBlocks, rbErr := buildBlocks(ctx, messages, true, transcriptCap, curModelInfo)
 				if rbErr != nil {
 					return TurnResult{}, rbErr
 				}
@@ -5516,6 +5564,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 				if retryErr == nil {
 					res = retryRes
 					sid = newSid
+					promptBlocks = retryBlocks
 					mode = "high_capacity_fallback"
 					rolloverReason = "rollover_high_tier_429"
 					if retrySe := DetectAntigravitySoftError(retryRes.Text); isUpstreamPoolCapacitySoftError(retrySe) &&
@@ -5565,7 +5614,11 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 			}
 		}
 	}
-	return s.finalizeCompletedTurn(ctx, res, turnStart, firstDeltaNs.Load(), messages, currentFirstFp, isCompactionReq, sid, mode, rolloverReason)
+	result, err := s.finalizeCompletedTurn(ctx, res, turnStart, firstDeltaNs.Load(), messages, currentFirstFp, isCompactionReq, sid, mode, rolloverReason)
+	if imageHandoff && err == nil && result.FailedNotice == "" && DetectAntigravitySoftError(result.Text) == nil {
+		s.rememberParkedToolImages(sid, promptBlocks)
+	}
+	return result, err
 }
 
 // consumeToolCatalogLocked updates the session's active tool whitelist in-place and returns any

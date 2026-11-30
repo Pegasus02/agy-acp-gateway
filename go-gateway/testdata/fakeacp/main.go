@@ -1219,7 +1219,7 @@ func main() {
 						})
 						return
 					}
-					if tNum == 1 {
+					if tNum == 1 || strings.Contains(txt, "[FAKE_REPEAT_IMAGE_READ]") {
 						mcpName := findMcpTool(sess, "Bash")
 						res := callMcp(sess, "tools/call", map[string]any{
 							"name":      mcpName,
@@ -1232,6 +1232,9 @@ func main() {
 									if cm, ok := item.(map[string]any); ok {
 										if ct, _ := cm["type"].(string); ct == "image" {
 											reply = "MCP_IMAGE_OFFLOADED_BUG"
+										}
+										if text, _ := cm["text"].(string); strings.Contains(text, "identical to prior attachment(s)") && res["isError"] == false {
+											reply = "MCP_IMAGE_REFERENCE_OK sid=" + sess.ID
 										}
 									}
 								}

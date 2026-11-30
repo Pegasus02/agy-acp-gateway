@@ -78,7 +78,7 @@ python3 tools/agy_extra_patch.py --binary bin/agy-acp-900k --in-place
 
 ```bash
 cp .env.example deploy/.env
-# 编辑 deploy/.env，修改 AGY_API_KEYS（如需代理再填 AGY_UPSTREAM_PROXY）
+# 编辑 deploy/.env，修改 AGY_API_KEYS（建议同时设 AGY_DASHBOARD_PASSWORD；如需代理再填 AGY_UPSTREAM_PROXY）
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
@@ -94,7 +94,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 ```bash
 cp .env.example .env
-# 编辑 .env，修改 AGY_API_KEYS（如需代理再填 AGY_UPSTREAM_PROXY）
+# 编辑 .env，修改 AGY_API_KEYS（建议同时设 AGY_DASHBOARD_PASSWORD；如需代理再填 AGY_UPSTREAM_PROXY）
 ./scripts/gw.sh start
 ```
 
@@ -107,9 +107,9 @@ curl -fsS http://127.0.0.1:18890/healthz
 
 ### 3. 登录 Google 账号
 
-浏览器打开 `http://127.0.0.1:18891/`（登录框用户名随便填，密码填 `.env` 里的 `AGY_API_KEYS`），点击右上角 **账号**：
+浏览器打开 `http://127.0.0.1:18891/`（登录框用户名随便填，密码填 `.env` 里的 `AGY_DASHBOARD_PASSWORD`，未设置时回退用 `AGY_API_KEYS`），点击右上角 **账号**：
 
-- **网页链接授权**（Linux / WSL2 / Docker 推荐；原生 `darwin_arm64` 请用下面两种方式）：点击 **新增账号槽位** 选好代理并保存，再点 **生成 Google 授权链接** 在浏览器登录。登录完成后跳转到 `http://localhost:.../?code=...` 显示无法访问是正常的，把地址栏里的完整链接复制回弹窗输入框提交即可。
+- **网页链接授权**（原生支持 Linux、macOS `darwin_arm64` / `darwin_amd64`、WSL2 与 Docker）：点击 **新增账号槽位** 选好代理并保存，再点 **生成 Google 授权链接** 在浏览器登录。登录完成后跳转到 `http://localhost:.../?code=...` 显示无法访问是正常的，把地址栏里的完整链接复制回弹窗输入框提交即可。
 - **导入 Token JSON**：在授权弹窗里直接粘贴已有的 `antigravity-oauth-token` JSON 内容。
 - **命令行登录**（仅主账号）：运行 `./bin/agy-acp-900k login`（Docker 容器内执行 `docker exec -it agy-acp-gateway /app/bin/agy-acp-900k login`）。
 
@@ -312,7 +312,8 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-3.1-flash-image:generateCo
 | **走全局号池** | `Bearer <主Key>` | 按面板当前策略自动选健康账号 |
 | **指定某个账号** | `Bearer <主Key>@acct:<账号ID>` | 也可传请求头 `X-Agy-Account: <账号ID>` |
 | **指定某个账号分组** | `Bearer <主Key>@group:<分组ID>` | 也可传请求头 `X-Agy-Group: <分组ID>` |
-| **发给下游的受限 Key** | `Bearer <专属Key>` | 在面板的账号或分组里生成，无法登录 `:18891` 后台 |
+| **面板签发的客户端 Key** | `Bearer agy-ck-...` | 在 `:18891` 签发（仅存 SHA-256 摘要于 `client_keys.json`），支持绑定全局号池、分组或单账号及可选模型白名单；访问 `:18891` 严格返回 `401` |
+| **发给下游的受限 Key** | `Bearer <专属Key>` | 在面板的账号或分组里配置，无法登录 `:18891` 后台 |
 
 ### 调度说明
 
@@ -337,16 +338,17 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-3.1-flash-image:generateCo
 | `:18890` | `POST /v1/chat/completions`, `/v1/responses` | OpenAI 对话与 Responses 接口 |
 | `:18890` | `POST /v1/images/generations`, `/v1/images/edits` | OpenAI 文生图与参考图改图接口 |
 | `:18890` | `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent` | Google Gemini 原生接口 |
-| `:18891` | `GET /`, `/api/dashboard`, `/api/accounts*`, `/api/upgrade*` | Web 管理面板与账号接口（仅主 Key 可访问） |
-| `:18891` | `GET /metrics` | Prometheus 监控指标（仅主 Key 可访问） |
+| `:18891` | `GET /`, `/api/dashboard`, `/api/accounts*`, `/api/client-keys*`, `/api/upgrade*` | Web 管理面板、账号与客户端 Key 接口（需 `AGY_DASHBOARD_PASSWORD`，未设置时回退用主 Key） |
+| `:18891` | `GET /metrics` | Prometheus 监控指标（需 `AGY_DASHBOARD_PASSWORD`，未设置时回退用主 Key） |
 
 ### 常用环境变量 (`.env`)
 
-日常部署通常只需改前 4 项，完整配置见 [`.env.example`](.env.example)：
+日常部署通常只需关注前 5 项，完整配置见 [`.env.example`](.env.example)：
 
 | 变量名 | 默认值 | 用途 |
 | :--- | :--- | :--- |
-| `AGY_API_KEYS` | *(仅本机访问可留空)* | 主访问密钥（多个用逗号分隔），用于 `:18890` 调用与 `:18891` 登录 |
+| `AGY_DASHBOARD_PASSWORD` | *(空，回退用 `AGY_API_KEYS`)* | `:18891` 独立管理密码（支持明文或 `sha256:<64位十六进制>` 摘要）；设置后 `:18891` 严格拒绝主 Key 与客户端 Key |
+| `AGY_API_KEYS` | *(仅本机访问可留空)* | 主访问密钥（多个用逗号分隔），用于 `:18890` 调用（未设 `AGY_DASHBOARD_PASSWORD` 时兼作 `:18891` 登录密码） |
 | `AGY_LISTEN_HOST` | `127.0.0.1` | 监听地址（Docker 容器内默认设为 `0.0.0.0`） |
 | `AGY_GW_PORT` / `AGY_DASH_PORT` | `18890` / `18891` | AI 接口端口 / Web 管理面板端口 |
 | `AGY_UPSTREAM_PROXY` | *(空)* | 主账号默认代理（如 `http://127.0.0.1:7890`；子账号在网页里单独配） |
@@ -364,6 +366,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-3.1-flash-image:generateCo
 
 | 变量名 | 默认值 | 用途 |
 | :--- | :--- | :--- |
+| `AGY_DASHBOARD_PASSWORD_FILE` / `AGY_CLIENT_KEYS_FILE` | *(可选)* | `:18891` 管理密码（支持明文或 `sha256:` 摘要）文件路径与客户端 Key SHA-256 存储文件路径（默认与 `accounts.json` 同目录的 `client_keys.json`） |
 | `AGY_DASHBOARD_PEERS` | *(空)* | 在同一个 `:18891` 面板汇总查看多台机器的网关（`id\|名称\|url\|key;...`） |
 | `AGY_PROXY_PRESETS_FILE` / `AGY_RESIN_HOST` / `AGY_RESIN_PROXY_TOKEN` | *(可选)* | 为面板配置命名的静态代理池预设 |
 | `AGY_MEM_PRESSURE_WARN_PCT` / `HIGH_PCT` | `70` / `80` | 容器内存告警与高压回收百分比阈值 |
@@ -442,6 +445,8 @@ Web 后台样式规范见 [`DESIGN.md`](DESIGN.md)。
 
 ## 近期更新
 
+- **`v2.4.3` (2026-11-30)**：解耦 `:18891` 管理面密码（`AGY_DASHBOARD_PASSWORD` / `sha256:<64位十六进制>`）与 `:18890` 数据面鉴权，新增面板签发 SHA-256 客户端 API Key（`/api/client-keys*`、`agy-ck-...`）与本机升级器免 `docker exec` 校验凭据 `probe.token`；补齐原生 macOS（`darwin_arm64` / `darwin_amd64`）PTY 网页授权与独立钥匙串隔离、`/usage` 地区资格判定、同会话挂起工具结果图片续传，以及行首锚定的 `verification_required` 软错误识别（PR #12）。
+- **`v2.4.2` (2026-11-29)**：新增 `AGY_PROMPT_THOUGHT_IDLE_TIMEOUT_SEC=480` 长思考静默阶段，优化 Default Agent 1x 系统提示词一致性，支持 `agy 1.5.20` `-32002` 快速换号重试，并接入 `systemd-run` 独立 cgroup 的 `hot_deploy.sh` 热更新切换。
 - **`v2.4.1` (2026-11-29)**：按运行模式放行 `>=1.5.19` Default Agent 1x（默认仅拦截 `1.5.17` 与 `1.5.18` 并保留 `1.5.16` 回滚锚点），新增单账号 `AGY_CONV_MAX_MB=1536` 磁盘容量治理与孤儿产物清理、Gemini Schema `enum` 清洗、耐用 `fsync` 原子落盘，以及 `prev-gw-<sha12>` 回滚镜像锁定与 `hot_deploy.sh` 脱离式热更新脚本。
 - **`v2.4.0` (2026-11-29)**：新增 Default Agent 1x 模式（`AGY_ACP_AGENT_MODE=auto`）与 `PreToolUse` 安全钩子，使 `agy >=1.5.19` 恢复 `1.0x` 正常额度消耗；支持升级器 `1.5.16` / 最新版可逆热切换，并将 `ws-media` 改为单进程模式（省约 `121 MiB` 内存）。
 - **`v2.3.27` (2026-11-28)**：`/v1/images/*` 零拷贝流式传输与 `ReadAt` SQLite 按页提取图片，生图限流冷却与对话池隔离，修复流式空闲超时与全局并发准入边界。

@@ -53,6 +53,87 @@ func TestClassifyAgyNotice(t *testing.T) {
 	}
 }
 
+func TestDetectAntigravitySoftErrorVerificationRequiredAnchoring(t *testing.T) {
+	if !isStatusMarker("⚠ Verification Required") {
+		t.Fatal("expected bare U+26A0 status marker to be recognized")
+	}
+	if isStatusMarker("⚠️ Verification Required") {
+		t.Fatal("emoji warning U+26A0 U+FE0F must not be treated as agy status marker")
+	}
+
+	positiveCases := []string{
+		"⚠ Verification Required\nVerify your account to continue: https://accounts.google.com/signin/continue?continue=https://antigravity.google/verify",
+		"\n  ⚠ Verification Required  \nVerify your account to continue",
+		"Verification Required\nVerify your account to continue",
+		"Verification Required",
+		"Verification Required: https://accounts.google.com/verify",
+		"Verification Required.",
+		"⚠ PERMISSION_DENIED (code 403): VALIDATION_REQUIRED: Verify your account to continue: https://accounts.google.com/signin/continue",
+		"PERMISSION_DENIED (code 403): VALIDATION_REQUIRED: Verify your account to continue: https://accounts.google.com/signin/continue",
+		"PERMISSION_DENIED: VALIDATION_REQUIRED. Verify your account at https://accounts.google.com/signin/continue",
+		"PERMISSION_DENIED (code 403): Verify your account to continue: https://accounts.google.com/signin/continue",
+		"Error: VALIDATION_REQUIRED: Verify your account to continue",
+		"Error: PERMISSION_DENIED (code 403): VALIDATION_REQUIRED: Verify your account to continue",
+		"Error: Verification Required",
+		"Verify your account to continue: https://accounts.google.com/signin/continue",
+		"Verify your account to continue",
+		"VALIDATION_REQUIRED: Verify your account",
+		"⚠ Agent execution terminated due to error: VALIDATION_REQUIRED",
+		"⚠ Agent execution terminated due to error: Verify your account to continue",
+		"⚠ RPC error: code = PermissionDenied desc = account verification required",
+	}
+	for _, tc := range positiveCases {
+		se := DetectAntigravitySoftError(tc)
+		if se == nil || se.StatusCode != http.StatusServiceUnavailable || se.ErrorType != "verification_required" {
+			t.Errorf("expected 503 verification_required for upstream notice %q, got %+v", tc, se)
+		}
+	}
+
+	negativeCases := []string{
+		"已按安排同步推进两件事：\n1. 修复了 VALIDATION_REQUIRED 误判，避免正常技术回复触发 503 verification_required；\n2. 补充了 Verify your account to continue 的锚定单测。",
+		"When Google challenges an account, the upstream error \"Verify your account to continue\" includes an accounts.google.com URL.",
+		"\"Verify your account to continue\" is only treated as an upstream error when anchored at the start of the notice.",
+		"`VALIDATION_REQUIRED` in assistant prose must never poison a healthy account.",
+		"# Account Pool States\n\nVerification Required\n\nVerify your account to continue: https://accounts.google.com/signin/continue",
+		"Here is the upstream notice text:\nVerification Required\nVerify your account to continue",
+		"⚠️ Verification Required",
+		"⚠️ Verification Required\nVerify your account to continue: https://accounts.google.com/signin/continue",
+		"\n  ⚠️ VALIDATION_REQUIRED: example markdown callout",
+		"⚠️ Verify your account to continue",
+		"Verification required fields must be populated before submitting the OAuth form.",
+		"Verification Required modal is rendered by the web dashboard.",
+		"VALIDATION_REQUIRED_COUNT is exported in health metrics.",
+		"Verify your account to continuesuffix should not match word boundary.",
+	}
+	for _, tc := range negativeCases {
+		if se := DetectAntigravitySoftError(tc); se != nil {
+			t.Errorf("unexpected false-positive SoftError for prose %q: %+v", tc, se)
+		}
+	}
+
+	feed := func(chunks ...string) (*activeTurnState, string) {
+		turn := &activeTurnState{}
+		var out strings.Builder
+		for _, c := range chunks {
+			out.WriteString(turn.acceptTextLocked(c))
+		}
+		out.WriteString(turn.finishNoticeLocked())
+		return turn, out.String()
+	}
+
+	if turn, out := feed("已按安排同步推进两件事：\n1. 修复了 VALIDATION_REQUIRED 误判\n\nVerification Required\n"); turn.noticeFailed || DetectAntigravitySoftError(out) != nil {
+		t.Fatalf("Chinese/Markdown prose triggered false positive in turn pipeline: failed=%v out=%q", turn.noticeFailed, out)
+	}
+	if turn, out := feed("⚠️ Verification Required\nVerify your account to continue\n"); turn.noticeFailed || !strings.Contains(out, "⚠️ Verification Required") || DetectAntigravitySoftError(out) != nil {
+		t.Fatalf("emoji warning markdown triggered false positive in turn pipeline: failed=%v out=%q", turn.noticeFailed, out)
+	}
+	turnReal, outReal := feed("\n⚠ Verification Required\nVerify your account to continue: https://accounts.google.com/signin/continue\n")
+	effReal := noticeOnlyText(outReal, formatTerminalNoticeWithDetail(turnReal.noticeText, turnReal.lastRetryDetail), 0)
+	if se := DetectAntigravitySoftError(effReal); se == nil || se.StatusCode != http.StatusServiceUnavailable || se.ErrorType != "verification_required" || !strings.Contains(se.Message, "https://accounts.google.com/signin/continue") {
+		t.Fatalf("real two-line ⚠ Verification Required notice failed turn pipeline detection: %+v (eff=%q)", se, effReal)
+	}
+}
+
 func TestAgyNoticeNeverLeaksToClients(t *testing.T) {
 	baseURL, cleanup := startTestGateway(t)
 	defer cleanup()

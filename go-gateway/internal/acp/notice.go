@@ -63,7 +63,13 @@ var (
 	)
 
 	SoftErrBlockedRe = regexp.MustCompile(`(?i)^\s*The prompt could not be submitted|Generative AI Prohibited Use policy|prompt contains sensitive words`)
-	softErrVerifyRe  = regexp.MustCompile(`(?im)^\s*⚠?\s*Verification Required\s*$|Verify your account to continue|\bVALIDATION_REQUIRED\b`)
+	softErrVerifyRe  = regexp.MustCompile(
+		`(?i)^\s*(?:⚠\s*)?(?:error\s*:\s*)?(?:permission_denied(?:\s*\(code\s*403\))?\s*:\s*)?(?:` +
+			`verification[ \t]+required[ \t]*(?::|\.|\r|\n|$)` +
+			`|verify[ \t]+your[ \t]+account[ \t]+to[ \t]+continue\b` +
+			`|validation_required\b` +
+			`)`,
+	)
 	httpsURLScanRe   = regexp.MustCompile(`https://[^\s"'<>)\]]+`)
 	SoftErrLicenseRe = regexp.MustCompile(`(?i)(?:you\s+do\s+not\s+have\s+a\s+valid\s+license\b|gemini_enterprise_license_not_valid\b|ccpa_ineligible_tier_id\b|\(#3501\)|#3501\b)`)
 	softErrTermRe    = regexp.MustCompile(`(?im)^\s*⚠\s*Agent execution terminated due to error`)

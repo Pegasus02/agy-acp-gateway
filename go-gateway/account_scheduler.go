@@ -978,6 +978,31 @@ func (am *AccountManager) RecordAccountFailoverOut(accountID string) {
 	am.healthMu.Unlock()
 }
 
+// isRegionEligibilityError identifies non-ToS regional/location eligibility check failures from agy
+// (e.g. "Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.").
+// These indicate quota/eligibility probing is unavailable from the current egress location (quota unknown),
+// NOT a ToS ban or OAuth credential failure.
+func isRegionEligibilityError(errMsg string) bool {
+	message := strings.ToLower(errMsg)
+	if !strings.Contains(message, "eligibility check failed") {
+		return false
+	}
+	for _, phrase := range []string{
+		"not currently available in your location",
+		"not available in your location",
+		"not available in your region",
+		"not available in your country",
+		"location is not supported",
+		"region is not supported",
+		"country is not supported",
+	} {
+		if strings.Contains(message, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 func isToSOrBanError(statusCode int, errType, errMsg string) bool {
 	low := strings.ToLower(errType + " " + errMsg)
 	for _, needle := range []string{
@@ -1140,8 +1165,9 @@ func (am *AccountManager) triggerAsyncAuthReprobe(accountID string) {
 		ID:      acc.ID,
 		Label:   acc.Label,
 		BaseURL: fmt.Sprintf("http://127.0.0.1:%d", dashPort),
+		APIKey:  am.childLoopbackKey,
 	}
-	fallbackKey := defaultPeerAPIKey(gwcfg.Current())
+	fallbackKey := am.childLoopbackCredential()
 	go func() {
 		q, _, _ := fetchPeerQuotaLite(peer, true, fallbackKey)
 		if q == nil {
@@ -1391,6 +1417,9 @@ func (am *AccountManager) RecordQuotaSyncOutcome(accountID, errMsg string) {
 		return
 	}
 	isVerify := isVerificationRequiredError("", raw)
+	if !isVerify && isRegionEligibilityError(raw) {
+		return
+	}
 	isBan := !isVerify && isToSOrBanError(0, "", raw)
 	isAuth := !isVerify && !isBan && isAuthErrorMessage(raw)
 	if !isVerify && !isBan && !isAuth {
@@ -1955,6 +1984,16 @@ func (am *AccountManager) MatchesGroupKey(candidate string) (AccountGroup, bool)
 			}
 		}
 	}
+	if ck, ok := GlobalClientKeys.MatchReadOnly(candidate); ok {
+		if ck.Scope == ClientKeyScopeGroup {
+			if grp, exists := am.GetGroup(ck.ScopeID); exists {
+				return grp, true
+			}
+			// Group was deleted after the key was issued: fail closed instead of widening to the global pool.
+			return AccountGroup{ID: ck.ScopeID, Label: ck.ScopeID, BoundKeys: []string{}}, true
+		}
+		return AccountGroup{}, false
+	}
 	cBytes := []byte(candidate)
 	am.mu.RLock()
 	defer am.mu.RUnlock()
@@ -2004,6 +2043,24 @@ func (am *AccountManager) ResolveGroupScope(r *http.Request) (grp *AccountGroup,
 	}
 	hdrGrp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Agy-Group")))
 	if reqK := requestKey(r); reqK != "" {
+		if ck, ok := GlobalClientKeys.MatchReadOnly(reqK); ok {
+			switch ck.Scope {
+			case ClientKeyScopeGlobal:
+				if hdrGrp != "" {
+					return nil, true, errors.New("X-Agy-Group header is not permitted for client API keys")
+				}
+			case ClientKeyScopeGroup:
+				if hdrGrp != "" && hdrGrp != ck.ScopeID {
+					return nil, true, fmt.Errorf("X-Agy-Group %q cannot override API key bound to group %q", hdrGrp, ck.ScopeID)
+				}
+				matchedGrp, exists := am.GetGroup(ck.ScopeID)
+				if !exists {
+					return nil, true, fmt.Errorf("account group %q bound to this API key is not found", ck.ScopeID)
+				}
+				cp := matchedGrp
+				return &cp, true, nil
+			}
+		}
 		if matchedGrp, ok := am.MatchesGroupKey(reqK); ok {
 			if hdrGrp != "" && hdrGrp != matchedGrp.ID {
 				return nil, true, fmt.Errorf("X-Agy-Group %q cannot override API key bound to group %q", hdrGrp, matchedGrp.ID)
@@ -2107,8 +2164,11 @@ func (am *AccountManager) UpsertGroup(in AccountGroup) (AccountGroup, error) {
 		if k == "" || seenKeys[k] {
 			continue
 		}
-		if rawMasterKeyMatches(k) {
-			return AccountGroup{}, errors.New("分组专属 Key 不可与网关主管理 Key 相同")
+		if rawMasterKeyMatches(k) || dashboardPasswordMatches(k) {
+			return AccountGroup{}, errors.New("分组专属 Key 不可与网关主管理 Key 或控制台管理员密码相同")
+		}
+		if strings.HasPrefix(k, ClientKeyPrefix) {
+			return AccountGroup{}, errors.New("agy-ck- 前缀保留给控制台签发的哈希客户端 Key，请直接在“客户端 API Key”标签页管理")
 		}
 		seenKeys[k] = true
 		cleanKeys = append(cleanKeys, k)
@@ -2648,18 +2708,28 @@ var healthCheckUsageProbeHook func(acc AccountProfile) string
 // so "已验证, 重检" immediately verifies recovery, clears stale QuotaSnapshot.Error backoff, and
 // avoids falsely clearing verification_required when /usage still rejects the account.
 func (am *AccountManager) reprobeAccountUsageOnHealthCheck(acc AccountProfile) string {
-	if healthCheckUsageProbeHook != nil {
-		return strings.TrimSpace(healthCheckUsageProbeHook(acc))
-	}
-	if testing.Testing() {
-		return ""
-	}
 	isActionableErr := func(msg string) bool {
 		m := strings.TrimSpace(msg)
 		if m == "" {
 			return false
 		}
-		return isVerificationRequiredMessage(m) || isAuthErrorMessage(m) || isToSOrBanError(http.StatusForbidden, "", m)
+		if isVerificationRequiredMessage(m) {
+			return true
+		}
+		if isRegionEligibilityError(m) {
+			return false
+		}
+		return isAuthErrorMessage(m) || isToSOrBanError(http.StatusForbidden, "", m)
+	}
+	if healthCheckUsageProbeHook != nil {
+		m := strings.TrimSpace(healthCheckUsageProbeHook(acc))
+		if isActionableErr(m) {
+			return m
+		}
+		return ""
+	}
+	if testing.Testing() {
+		return ""
 	}
 	if acc.Primary {
 		ResetOfficialQuotaBackoff()
@@ -2675,7 +2745,7 @@ func (am *AccountManager) reprobeAccountUsageOnHealthCheck(acc AccountProfile) s
 	managedPeers, _ := am.ManagedPeersForDashboard()
 	for _, peer := range managedPeers {
 		if strings.EqualFold(strings.TrimSpace(peer.ID), strings.TrimSpace(acc.ID)) {
-			q, _, errMsg := fetchPeerQuotaLite(peer, true, defaultPeerAPIKey(gwcfg.Current()))
+			q, _, errMsg := fetchPeerQuotaLite(peer, true, am.childLoopbackCredential())
 			if q != nil && isActionableErr(q.Error) {
 				return q.Error
 			}

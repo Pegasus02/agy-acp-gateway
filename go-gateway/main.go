@@ -37,8 +37,12 @@ func main() {
 	if authConfigErr != nil {
 		LogEvent("AUTH_CONFIG_ERR", authConfigErr.Error(), nil)
 	}
+	if dashboardCreds.err != nil {
+		LogEvent("DASHBOARD_AUTH_CONFIG_ERR", dashboardCreds.err.Error(), nil)
+	}
 	GlobalAccountManager.Init()
 	syncPrimaryPromptSemBeforeServe()
+	publishLoopbackProbeToken()
 	gw := NewGatewayServer()
 	if !isChildAccountWorker() {
 		GlobalAccountManager.SetPrimaryOccupiedSlotsFn(gw.CountOccupiedWorkerSlots)
@@ -83,6 +87,7 @@ func main() {
 			"defaultModel":         DefaultModelID,
 			"models":               modelIDs,
 			"authEnabled":          authEnabled(),
+			"dashboardAuth":        dashboardAuthMode(),
 			"maxLiveWorkers":       effectiveMaxLiveWorkers(),
 			"maxConcurrentPrompts": effectiveMaxConcurrentPrompts(),
 			"pureApiHome":          PureApiHome,

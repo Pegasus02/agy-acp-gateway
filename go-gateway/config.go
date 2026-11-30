@@ -612,7 +612,9 @@ func initConfig() {
 	AcpRecordDir = s.AcpRecordDir
 	syncModelRegistryConfig(s)
 	apiKeys = loadAPIKeys()
+	dashboardCreds = loadDashboardCredentials()
 	GlobalStore.Init(GatewayStateDB)
+	publishLoopbackProbeToken()
 }
 
 func truncateRunes(s string, maxRunes int) string {

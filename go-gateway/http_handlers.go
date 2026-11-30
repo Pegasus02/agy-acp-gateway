@@ -134,7 +134,7 @@ func isDirectLoopbackSameOrigin(r *http.Request) bool {
 	return isAllowedLoopbackHost(reqHost) && strings.EqualFold(reqHost, u.Host)
 }
 
-func applyCORSAndSecurityGuards(w http.ResponseWriter, r *http.Request) bool {
+func applyCORSAndSecurityGuards(w http.ResponseWriter, r *http.Request, authActive bool) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	isDataPlane := isDataPlaneCORSPath(r.URL.Path)
 	if isDataPlane && origin != "" && len(r.Header.Values("Origin")) == 1 && AllowedCorsOrigins[origin] {
@@ -143,7 +143,7 @@ func applyCORSAndSecurityGuards(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Vary", "Origin")
 	}
 	isV1Beta := strings.HasPrefix(r.URL.Path, "/v1beta/")
-	if !authEnabled() {
+	if !authActive {
 		if !isAllowedLoopbackHost(r.Host) {
 			if isV1Beta {
 				writeGeminiError(w, http.StatusForbidden, "non-loopback Host header rejected on unauthenticated gateway")
@@ -172,7 +172,7 @@ func applyCORSAndSecurityGuards(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path == "/v1/images/edits" && strings.HasPrefix(ct, "multipart/form-data") {
 			allowedCT = true
 		}
-		if (!authEnabled() && !allowedCT) || (ct != "" && !allowedCT) {
+		if (!dataPlaneAuthEnabled() && !allowedCT) || (ct != "" && !allowedCT) {
 			if isV1Beta {
 				writeGeminiError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 				return false
@@ -264,6 +264,30 @@ func estimateCountTokensFromBody(body map[string]any) (int, error) {
 	return est, nil
 }
 
+// isDashboardAuthPath reports whether path belongs to the admin plane guarded by checkDashboardAuth.
+func isDashboardAuthPath(path string) bool {
+	switch path {
+	case "/", "/dashboard", "/api/dashboard", "/api/quota", "/api/upgrade", "/api/upgrade/approve",
+		"/api/accounts", "/api/client-keys", "/health", "/v1/health", "/metrics":
+		return true
+	}
+	return strings.HasPrefix(path, "/api/accounts/") ||
+		strings.HasPrefix(path, "/api/client-keys/") ||
+		strings.HasPrefix(path, "/api/internal/")
+}
+
+// requestAuthActive reports whether the plane serving path enforces credentials; unauthenticated
+// planes additionally get loopback Host / same-origin hardening in applyCORSAndSecurityGuards.
+func requestAuthActive(path string, dashboardPath, gatewayHealth bool) bool {
+	if dashboardPath {
+		return dashboardAuthEnabled()
+	}
+	if gatewayHealth || strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/v1beta/") {
+		return dataPlaneAuthEnabled()
+	}
+	return dashboardAuthEnabled() && dataPlaneAuthEnabled()
+}
+
 func (gs *GatewayServer) GatewayOnlyHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
@@ -276,7 +300,7 @@ func (gs *GatewayServer) GatewayOnlyHandler() http.Handler {
 			_, _ = w.Write([]byte(`{"error":"Not found on gateway API port"}`))
 			return
 		}
-		gs.ServeHTTP(w, r)
+		gs.serveHTTP(w, r, true)
 	})
 }
 
@@ -515,6 +539,10 @@ func (cw *childSlotHeaderWriter) Unwrap() http.ResponseWriter {
 }
 
 func (gs *GatewayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	gs.serveHTTP(w, r, false)
+}
+
+func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatewayPort bool) {
 	reqID := gs.reqCounter.Add(1)
 	path := r.URL.Path
 	if r.Method == http.MethodPost && (strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/v1beta/")) {
@@ -568,16 +596,27 @@ func (gs *GatewayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !applyCORSAndSecurityGuards(w, r) {
+	gatewayHealth := gatewayPort && (path == "/health" || path == "/v1/health")
+	dashboardPath := !gatewayHealth && isDashboardAuthPath(path)
+	if !applyCORSAndSecurityGuards(w, r, requestAuthActive(path, dashboardPath, gatewayHealth)) {
 		return
 	}
 
-	if path == "/" || path == "/dashboard" || path == "/api/dashboard" || path == "/api/quota" || path == "/api/upgrade" || path == "/api/upgrade/approve" || path == "/api/accounts" || strings.HasPrefix(path, "/api/accounts/") || strings.HasPrefix(path, "/api/internal/") || path == "/health" || path == "/v1/health" || path == "/metrics" {
+	if gatewayHealth {
+		if !checkAPIAuth(w, r) {
+			return
+		}
+	} else if dashboardPath {
 		if !checkDashboardAuth(w, r) {
 			return
 		}
 	} else if strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/v1beta/") {
 		if !checkAPIAuth(w, r) {
+			return
+		}
+		var ok bool
+		r, ok = enforceClientKeyModelAllowlist(w, r)
+		if !ok {
 			return
 		}
 		var handled bool
@@ -698,6 +737,11 @@ func (gs *GatewayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if path == "/api/accounts" || strings.HasPrefix(path, "/api/accounts/") {
 		HandleAccountsAPI(w, r)
+		return
+	}
+
+	if path == "/api/client-keys" || strings.HasPrefix(path, "/api/client-keys/") {
+		HandleClientKeysAPI(w, r)
 		return
 	}
 

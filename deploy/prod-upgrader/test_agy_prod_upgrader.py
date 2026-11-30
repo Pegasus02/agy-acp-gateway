@@ -3566,6 +3566,422 @@ class UpgraderTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_gateway_release_sh_sha256_dashboard_password_probe_token_and_auth_modes(self):
+        import http.server
+        import subprocess
+        import threading
+
+        prod_root = self.root / "prod-probe-rel"
+        (prod_root / "bin").mkdir(parents=True)
+        (prod_root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        (prod_root / "bin" / "agy-acp-gateway").write_text("old-gw-bin", encoding="utf-8")
+        (prod_root / "data" / "agy" / "1.5.20-aaaa1111").mkdir(parents=True)
+        (prod_root / "data" / "agy" / "1.5.20-aaaa1111" / "agy-acp-900k").write_text("agy-bin", encoding="utf-8")
+        (prod_root / "data" / "agy" / "current").symlink_to("1.5.20-aaaa1111")
+        (prod_root / "data" / "upgrade").mkdir(parents=True)
+
+        def stage_release(rel_name):
+            rdir = prod_root / "releases" / rel_name
+            (rdir / "bin").mkdir(parents=True)
+            (rdir / "bin" / "agy-acp-gateway").write_text(f"new-gw-{rel_name}", encoding="utf-8")
+            sha = self.m.sha256(rdir / "bin" / "agy-acp-gateway")
+            (rdir / "manifest.json").write_text(json.dumps({"artifacts": {"gateway": sha}}), encoding="utf-8")
+            rsh = rdir / "release.sh"
+            rsh.write_text((HERE / "gateway_release.sh").read_text(encoding="utf-8"), encoding="utf-8")
+            rsh.chmod(0o755)
+            return rdir, sha
+
+        shim_dir = self.root / "shims-probe"
+        shim_dir.mkdir()
+        curl_calls_file = self.root / "curl-probe-calls.jsonl"
+        sim_cfg_file = self.root / "sim-container-cfg.json"
+
+        (shim_dir / "sha256sum").write_text(
+            "#!/usr/bin/env python3\nimport hashlib, pathlib, sys\n"
+            "print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() + '  ' + sys.argv[1])\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "sha256sum").chmod(0o755)
+
+        (shim_dir / "curl").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "url = [a for a in args if a.startswith('http://')][-1]\n"
+            "hdrs = {}\n"
+            "for i, a in enumerate(args):\n"
+            "    if a == '-H' and i + 1 < len(args) and ':' in args[i + 1]:\n"
+            "        k, v = args[i + 1].split(':', 1)\n"
+            "        hdrs[k.strip().lower()] = v.strip()\n"
+            f"cfg = json.loads(pathlib.Path({str(sim_cfg_file)!r}).read_text(encoding='utf-8'))\n"
+            f"with open({str(curl_calls_file)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'args': args, 'url': url, 'headers': hdrs}) + '\\n')\n"
+            "if url.endswith('/healthz'):\n"
+            "    sys.stdout.write('{\"ok\":true}')\n"
+            "    sys.exit(0)\n"
+            "want_code = '%{http_code}' in args\n"
+            "if '/v1/models' in url or '/v1beta/models' in url:\n"
+            "    expected_gw = cfg.get('expected_gw_key', '')\n"
+            "    got = hdrs.get('x-api-key') or hdrs.get('x-goog-api-key') or ''\n"
+            "    if expected_gw and got != expected_gw:\n"
+            "        if want_code: sys.stdout.write('401'); sys.exit(0)\n"
+            "        sys.exit(22)\n"
+            "    if want_code: sys.stdout.write('200'); sys.exit(0)\n"
+            "    if url.endswith('/v1/models'):\n"
+            "        sys.stdout.write('{\"data\":[{\"id\":\"gemini-3.8-flash\"}]}')\n"
+            "    else:\n"
+            "        sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-3.8-flash\"}]}')\n"
+            "    sys.exit(0)\n"
+            "if url.endswith('/api/dashboard') or url.endswith('/api/upgrade'):\n"
+            "    dash_auth = cfg.get('dash_auth_enabled', True)\n"
+            "    valid_dash = set(cfg.get('valid_dash_creds', []))\n"
+            "    got = hdrs.get('x-api-key', '')\n"
+            "    if dash_auth and got not in valid_dash:\n"
+            "        if want_code: sys.stdout.write('401'); sys.exit(0)\n"
+            "        sys.exit(22)\n"
+            "    if want_code: sys.stdout.write('200'); sys.exit(0)\n"
+            "    if url.endswith('/api/dashboard'):\n"
+            "        sys.stdout.write('{\"geminiPool\":{}}')\n"
+            "    else:\n"
+            "        en = 'true' if dash_auth else 'false'\n"
+            "        sys.stdout.write('{\"enabled\":' + en + '}')\n"
+            "    sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "curl").chmod(0o755)
+
+        (shim_dir / "docker").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            f"cfg = json.loads(pathlib.Path({str(sim_cfg_file)!r}).read_text(encoding='utf-8'))\n"
+            "if args[:2] == ['run', '--rm'] and 'sha256sum' in args:\n"
+            "    print(cfg['cand_sha'] + '  /app/bin/agy-acp-gateway')\n"
+            "elif args and args[0] == 'exec':\n"
+            "    env = dict(os.environ)\n"
+            "    for k in ('AGY_API_KEYS', 'AGY_API_KEYS_FILE', 'AGY_DASHBOARD_PASSWORD', 'AGY_DASHBOARD_PASSWORD_FILE', 'AGY_STATE_DB', 'AGY_UPGRADE_DIR'):\n"
+            "        env.pop(k, None)\n"
+            "    env.update(cfg.get('container_env', {}))\n"
+            "    i = 1\n"
+            "    while i < len(args) and args[i] == '-e':\n"
+            "        k, v = args[i + 1].split('=', 1); env[k] = v; i += 2\n"
+            "    i += 1; cmd = args[i:]\n"
+            "    if cmd[:2] == ['sha256sum', '/app/bin/agy-acp-gateway']:\n"
+            "        print(cfg['cand_sha'] + '  /app/bin/agy-acp-gateway')\n"
+            "    else:\n"
+            "        sys.exit(subprocess.run(cmd, env=env).returncode)\n"
+            "elif args and args[0] == 'inspect':\n"
+            "    if '{{.Image}}' in args:\n"
+            "        print('sha256:' + '2' * 64)\n"
+            "    else:\n"
+            "        print('startedAt=now image=local health=healthy restarts=0')\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "docker").chmod(0o755)
+
+        seen_smoke_keys = []
+
+        class SmokeSrv(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen_smoke_keys.append(self.headers.get("x-api-key") or "")
+                b = json.dumps({"stop_reason": "end_turn", "content": [{"type": "text", "text": "OK"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), SmokeSrv)
+        gw_port = srv.server_port
+        dash_port = gw_port + 1
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base_env = dict(
+                os.environ,
+                PATH=f"{shim_dir}:{os.environ.get('PATH', '')}",
+                AGY_PROD_ROOT=str(prod_root),
+                AGY_GW_PORT=str(gw_port),
+                AGY_DASH_PORT=str(dash_port),
+            )
+            master_key = "sk-master-secret-999"
+            pw_hash = "sha256:" + "ab" * 32
+            probe_tok = "agy-probe-" + "cd" * 32
+
+            # 1. AGY_DASHBOARD_PASSWORD=sha256:<64-hex> + data/upgrade/probe.token -> uses agy-probe-*,
+            #    NEVER sends sha256:... or master key to :18891, checks unauthenticated /api/upgrade 401, exits 0.
+            (prod_root / "data" / "upgrade" / "probe.token").write_text(f"  {probe_tok} \n", encoding="utf-8")
+            rel1, sha1 = stage_release("20261130-sha-probe")
+            curl_calls_file.write_text("", encoding="utf-8")
+            sim_cfg_file.write_text(json.dumps({
+                "cand_sha": sha1,
+                "expected_gw_key": master_key,
+                "dash_auth_enabled": True,
+                "valid_dash_creds": [probe_tok],
+                "container_env": {
+                    "AGY_API_KEYS": master_key,
+                    "AGY_DASHBOARD_PASSWORD": pw_hash,
+                    "AGY_STATE_DB": str(prod_root / "data" / "gateway.db"),
+                },
+            }), encoding="utf-8")
+            r1 = subprocess.run(["sh", str(rel1 / "release.sh")], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r1.returncode, 0, msg=f"stdout={r1.stdout}\nstderr={r1.stderr}")
+            self.assertEqual((rel1 / "result").read_text(encoding="utf-8").strip(), "DEPLOYED_AND_VERIFIED")
+            self.assertEqual(seen_smoke_keys[-1], master_key)
+
+            logged1 = [json.loads(ln) for ln in curl_calls_file.read_text(encoding="utf-8").splitlines()]
+            for entry in logged1:
+                flat_args = " ".join(entry["args"])
+                self.assertNotIn(pw_hash, flat_args, "curl must NEVER send raw sha256:... digest")
+                if f":{dash_port}/" in entry["url"]:
+                    self.assertNotIn(master_key, flat_args, "curl must NEVER leak master AGY_API_KEYS to :18891")
+
+            unauth_upg = [
+                e for e in logged1
+                if e["url"] == f"http://127.0.0.1:{dash_port}/api/upgrade" and "%{http_code}" in e["args"]
+            ]
+            self.assertEqual(len(unauth_upg), 1, "must verify unauthenticated /api/upgrade returns HTTP 401")
+            self.assertEqual(unauth_upg[0]["headers"], {})
+
+            auth_dash = [
+                e for e in logged1
+                if e["url"] in (f"http://127.0.0.1:{dash_port}/api/dashboard", f"http://127.0.0.1:{dash_port}/api/upgrade")
+                and "%{http_code}" not in e["args"]
+            ]
+            self.assertEqual(len(auth_dash), 2)
+            for e in auth_dash:
+                self.assertEqual(e["headers"].get("x-api-key"), probe_tok)
+
+            # 2. Fail-closed when AGY_DASHBOARD_PASSWORD=sha256:... and probe.token is missing (or symlink):
+            #    must NOT fall back to master key on :18891, and must roll back cleanly on 401.
+            (prod_root / "data" / "upgrade" / "probe.token").unlink()
+            (prod_root / "data" / "upgrade" / "probe.token").symlink_to(prod_root / "Dockerfile")
+            rel2, sha2 = stage_release("20261130-sha-noprobe")
+            curl_calls_file.write_text("", encoding="utf-8")
+            sim_cfg_file.write_text(json.dumps({
+                "cand_sha": sha2,
+                "expected_gw_key": master_key,
+                "dash_auth_enabled": True,
+                "valid_dash_creds": [probe_tok],
+                "container_env": {
+                    "AGY_API_KEYS": master_key,
+                    "AGY_DASHBOARD_PASSWORD": pw_hash,
+                    "AGY_STATE_DB": str(prod_root / "data" / "gateway.db"),
+                },
+            }), encoding="utf-8")
+            r2 = subprocess.run(["sh", str(rel2 / "release.sh")], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertEqual((rel2 / "result").read_text(encoding="utf-8").strip(), "ROLLED_BACK")
+            for entry in [json.loads(ln) for ln in curl_calls_file.read_text(encoding="utf-8").splitlines()]:
+                flat_args = " ".join(entry["args"])
+                self.assertNotIn(pw_hash, flat_args)
+                if f":{dash_port}/" in entry["url"]:
+                    self.assertNotIn(master_key, flat_args)
+            (prod_root / "data" / "upgrade" / "probe.token").unlink()
+
+            # 3. Multi-line AGY_DASHBOARD_PASSWORD_FILE (# comment + SHA256:... + plaintext) picks plaintext line.
+            pw_file = self.root / "dash_pw.txt"
+            pw_file.write_text(f"# primary digest\nSHA256:{'11' * 32}\n  plain-admin-pw-77  \n", encoding="utf-8")
+            rel3, sha3 = stage_release("20261130-pwfile")
+            curl_calls_file.write_text("", encoding="utf-8")
+            sim_cfg_file.write_text(json.dumps({
+                "cand_sha": sha3,
+                "expected_gw_key": master_key,
+                "dash_auth_enabled": True,
+                "valid_dash_creds": ["plain-admin-pw-77"],
+                "container_env": {
+                    "AGY_API_KEYS": master_key,
+                    "AGY_DASHBOARD_PASSWORD": pw_hash,
+                    "AGY_DASHBOARD_PASSWORD_FILE": str(pw_file),
+                    "AGY_STATE_DB": str(prod_root / "data" / "gateway.db"),
+                },
+            }), encoding="utf-8")
+            r3 = subprocess.run(["sh", str(rel3 / "release.sh")], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r3.returncode, 0, msg=f"stdout={r3.stdout}\nstderr={r3.stderr}")
+            self.assertEqual((rel3 / "result").read_text(encoding="utf-8").strip(), "DEPLOYED_AND_VERIFIED")
+
+            # 4. Auth completely disabled (no AGY_DASHBOARD_PASSWORD*, no AGY_API_KEYS*), even when probe.token exists:
+            #    accepts {"enabled":false} without requiring 401 on unauthenticated /api/upgrade.
+            (prod_root / "data" / "upgrade" / "probe.token").write_text(probe_tok + "\n", encoding="utf-8")
+            rel4, sha4 = stage_release("20261130-open")
+            curl_calls_file.write_text("", encoding="utf-8")
+            sim_cfg_file.write_text(json.dumps({
+                "cand_sha": sha4,
+                "expected_gw_key": "",
+                "dash_auth_enabled": False,
+                "valid_dash_creds": [],
+                "container_env": {
+                    "AGY_STATE_DB": str(prod_root / "data" / "gateway.db"),
+                },
+            }), encoding="utf-8")
+            r4 = subprocess.run(["sh", str(rel4 / "release.sh")], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r4.returncode, 0, msg=f"stdout={r4.stdout}\nstderr={r4.stderr}")
+            self.assertEqual((rel4 / "result").read_text(encoding="utf-8").strip(), "DEPLOYED_AND_VERIFIED")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_dashboard_key_probe_token_hash_password_fail_closed_and_call_sites(self):
+        import subprocess
+
+        # Poison host .env to verify agy_prod_upgrader.py NEVER reads host .env directly.
+        (self.root / ".env").write_text(
+            "AGY_DASHBOARD_PASSWORD=poison-from-host-dotenv\nAGY_API_KEYS=poison-master-from-dotenv\n",
+            encoding="utf-8",
+        )
+        self.m.PUBLIC.mkdir(parents=True, exist_ok=True)
+        probe_path = self.m.PUBLIC / "probe.token"
+        valid_probe = "agy-probe-" + "a1b2c3d4" * 8
+        sha_pw = "sha256:" + "ef" * 32
+
+        class FakeHTTPResp:
+            def __init__(self, payload, status=200):
+                self._raw = json.dumps(payload).encode("utf-8")
+                self.status = status
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def make_docker_exec_runner(container_env):
+            exec_calls = []
+
+            def fake_run(cmd, timeout=600, check=True, **kw):
+                args = [str(c) for c in cmd]
+                exec_calls.append(args)
+                self.assertEqual(args[:4], ["docker", "exec", self.m.CONTAINER, "sh"])
+                self.assertEqual(args[4], "-c")
+                env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+                env.update(container_env)
+                cp = subprocess.run(["sh", "-c", args[5]], env=env, capture_output=True, text=True, timeout=10)
+                return types.SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+            return fake_run, exec_calls
+
+        # 1. Valid probe.token + sha256: password -> uses probe.token with ZERO docker exec and ZERO gateway_key() calls!
+        probe_path.write_text(f"  {valid_probe}\n", encoding="utf-8")
+        with mock.patch.object(self.m, "run", side_effect=AssertionError("docker exec must not run when probe.token is valid")), \
+                mock.patch.object(self.m, "gateway_key", side_effect=AssertionError("gateway_key must not run when probe.token is valid")):
+            self.assertEqual(self.m.dashboard_key(self.m.gateway_key), valid_probe)
+
+            seen_reqs = []
+
+            def fake_urlopen_ok(req, timeout=10):
+                seen_reqs.append((req.full_url, req.headers.get("X-api-key")))
+                if req.full_url.endswith("/api/dashboard"):
+                    return FakeHTTPResp({"instances": [{"id": "primary", "health": {"state": "healthy"}}]})
+                return FakeHTTPResp({"enabled": True, "agentModeConfig": "auto", "engine": {"alive": True, "running": "/data/agy/current/agy-acp-900k"}})
+
+            with mock.patch.object(self.m.urllib.request, "urlopen", side_effect=fake_urlopen_ok):
+                self.assertEqual(self.m.fetch_gateway_agent_mode(), "auto")
+                pv = self.m.fetch_pool_view()
+                eng = self.m.engine_info("sk-master-never-send")
+
+        self.assertIn("primary", pv)
+        self.assertEqual(eng.get("alive"), True)
+        self.assertEqual(
+            seen_reqs,
+            [
+                (f"http://127.0.0.1:{self.m.DASH_PORT}/api/upgrade", valid_probe),
+                (f"http://127.0.0.1:{self.m.DASH_PORT}/api/dashboard", valid_probe),
+                (f"http://127.0.0.1:{self.m.DASH_PORT}/api/upgrade", valid_probe),
+            ],
+        )
+
+        # 2. sha256: password WITHOUT probe.token (and unreadable AGY_DASHBOARD_PASSWORD_FILE) -> fails closed ("", never leaks master key!)
+        probe_path.unlink()
+        runner_sha, calls_sha = make_docker_exec_runner({"AGY_DASHBOARD_PASSWORD": sha_pw})
+        with mock.patch.object(self.m, "run", side_effect=runner_sha), \
+                mock.patch.object(self.m, "gateway_key", side_effect=AssertionError("gateway_key must not be called on fail-closed sha256 password")):
+            self.assertEqual(self.m.dashboard_key(self.m.gateway_key), "")
+            self.assertEqual(self.m.dashboard_key("sk-master-never-leak"), "")
+
+            seen_closed = []
+
+            def fake_urlopen_401(req, timeout=10):
+                seen_closed.append((req.full_url, req.headers.get("X-api-key")))
+                raise self.m.urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"401 Unauthorized"))
+
+            with mock.patch.object(self.m.urllib.request, "urlopen", side_effect=fake_urlopen_401):
+                self.assertEqual(self.m.fetch_gateway_agent_mode(), "unknown")
+                self.assertEqual(self.m.fetch_pool_view(), {})
+                self.assertEqual(self.m.engine_info("sk-master-never-leak"), {})
+
+        self.assertGreaterEqual(len(calls_sha), 5)
+        for _url, hdr_val in seen_closed:
+            self.assertIsNone(hdr_val, "fail-closed dashboard_key must omit x-api-key rather than leaking master key or sha256 digest")
+
+        runner_unreadable, _ = make_docker_exec_runner({"AGY_DASHBOARD_PASSWORD_FILE": str(self.root / "missing-pw-file.txt")})
+        with mock.patch.object(self.m, "run", side_effect=runner_unreadable), \
+                mock.patch.object(self.m, "gateway_key", side_effect=AssertionError("must fail closed on unreadable AGY_DASHBOARD_PASSWORD_FILE")):
+            self.assertEqual(self.m.dashboard_key(self.m.gateway_key), "")
+
+        # 3. Multi-line AGY_DASHBOARD_PASSWORD_FILE (# comment + sha256:... + plaintext) -> picks plaintext line
+        pw_file = self.root / "multi_dash_pw.txt"
+        pw_file.write_text(
+            f"# comment header\n\n  SHA256:{'22' * 32}  \n  plain-dash-secret-42  \nextra-line\n",
+            encoding="utf-8",
+        )
+        runner_multi, _ = make_docker_exec_runner({
+            "AGY_DASHBOARD_PASSWORD": sha_pw,
+            "AGY_DASHBOARD_PASSWORD_FILE": str(pw_file),
+        })
+        seen_multi = []
+
+        def fake_urlopen_multi(req, timeout=10):
+            seen_multi.append((req.full_url, req.headers.get("X-api-key")))
+            if req.full_url.endswith("/api/dashboard"):
+                return FakeHTTPResp({"instances": [{"id": "acc1", "health": {"state": "healthy"}}]})
+            return FakeHTTPResp({"enabled": True, "agentModeConfig": "default", "engine": {"alive": False}})
+
+        with mock.patch.object(self.m, "run", side_effect=runner_multi), \
+                mock.patch.object(self.m, "gateway_key", return_value="sk-master-unused"), \
+                mock.patch.object(self.m.urllib.request, "urlopen", side_effect=fake_urlopen_multi):
+            self.assertEqual(self.m.dashboard_key(self.m.gateway_key), "plain-dash-secret-42")
+            self.assertEqual(self.m.fetch_gateway_agent_mode(), "default")
+            self.assertIn("acc1", self.m.fetch_pool_view())
+            self.assertEqual(self.m.engine_info("sk-master-unused"), {"alive": False})
+
+        for _url, hdr_val in seen_multi:
+            self.assertEqual(hdr_val, "plain-dash-secret-42")
+        self.assertEqual(self.m.redact_secrets("auth=plain-dash-secret-42"), "auth=***")
+
+        # 4. Symlinked probe.token (and malformed/oversized probe.token) -> strictly rejected via _is_safe_data_file AND O_NOFOLLOW
+        outside_tok = self.root / "outside-probe.token"
+        outside_tok.write_text(valid_probe + "\n", encoding="utf-8")
+        probe_path.symlink_to(outside_tok)
+        self.assertFalse(self.m._is_safe_data_file(probe_path))
+        self.assertEqual(self.m._read_safe_probe_token(), "")
+        with mock.patch.object(self.m, "_is_safe_data_file", return_value=True):
+            self.assertEqual(self.m._read_safe_probe_token(), "", "os.O_NOFOLLOW must independently reject symlinked probe.token")
+        probe_path.unlink()
+
+        for bad_content in (
+            "agy-probe-short1234\n",
+            "agy-probe-" + "AB" * 32 + "\n",  # uppercase hex rejected by strict lowercase [0-9a-f]{32,128}
+            "agy-probe-" + "g0" * 32 + "\n",
+            valid_probe + "\nextra-line\n",
+            "agy-probe-" + "a" * 300 + "\n",  # > 256 bytes
+        ):
+            probe_path.write_text(bad_content, encoding="utf-8")
+            self.assertEqual(self.m._read_safe_probe_token(), "", f"expected rejection for {bad_content[:32]!r}")
+        probe_path.unlink()
+
+        # 5. redact_secrets scrubs any agy-probe-[A-Za-z0-9_-]{8,} token (even when never registered in _RUNTIME_SECRETS)
+        unregistered = "agy-probe-Unregistered_Token-9876543210abcdef"
+        self.assertNotIn(unregistered, self.m._RUNTIME_SECRETS)
+        scrubbed = self.m.redact_secrets(f"GET /api/upgrade x-api-key: {unregistered} failed; known={valid_probe}")
+        self.assertNotIn(unregistered, scrubbed)
+        self.assertNotIn(valid_probe, scrubbed)
+        self.assertEqual(scrubbed, "GET /api/upgrade x-api-key: *** failed; known=***")
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())
